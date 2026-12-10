@@ -1,0 +1,59 @@
+# No host port is published. Attach your MCP client to the mcp network.
+# Configure .env, then run: docker compose -f docker-compose.sidecar.yml up -d
+services:
+  aws-mcp:
+    image: ghcr.io/streaming-tech/aws-mcp:latest
+    # Keep hostname aligned with the service DNS name for DNS rebinding protection.
+    hostname: aws-mcp
+    restart: unless-stopped
+    user: '1000:1000'
+    env_file: .env
+    environment:
+      PORT: ${PORT:-8000}
+      AWS_MCP_CLIENT_EXPORT_DIR: ${AWS_MCP_CLIENT_EXPORT_DIR:-/tmp/aws-mcp}
+      AWS_MCP_ALLOWED_HOSTS: ${AWS_MCP_ALLOWED_HOSTS:-}
+      AWS_MCP_MAX_SESSIONS: ${AWS_MCP_MAX_SESSIONS:-10}
+      AWS_MCP_SESSION_IDLE_TIMEOUT: ${AWS_MCP_SESSION_IDLE_TIMEOUT:-3600}
+      AWS_MCP_QUERY_MAX_RESULTS: ${AWS_MCP_QUERY_MAX_RESULTS:-500}
+      AWS_MCP_RESPONSE_MAX_BYTES: ${AWS_MCP_RESPONSE_MAX_BYTES:-1048576}
+      AWS_MCP_REQUEST_TIMEOUT: ${AWS_MCP_REQUEST_TIMEOUT:-30}
+      AWS_MCP_MAX_CONCURRENCY: ${AWS_MCP_MAX_CONCURRENCY:-4}
+      AWS_MCP_BATCH_MAX_CALLS: ${AWS_MCP_BATCH_MAX_CALLS:-20}
+      AWS_MCP_EXPORT_RETENTION: ${AWS_MCP_EXPORT_RETENTION:-86400}
+    volumes:
+      - ${AWS_MCP_CONFIG_DIR:?Set AWS_MCP_CONFIG_DIR in .env}:/config/.aws:ro
+      - ${AWS_MCP_EXPORT_DIR:?Set AWS_MCP_EXPORT_DIR in .env}:/tmp/aws-mcp
+    networks:
+      - mcp
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test:
+        - CMD
+        - /app/.venv/bin/python
+        - -c
+        - "import os; from urllib.request import urlopen; urlopen(f'http://127.0.0.1:{os.environ.get(\"PORT\", \"8000\")}/health', timeout=3).close()"
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+
+  # Add your actual client service, retaining any other networks it needs:
+  # mcp-client:
+  #   image: your-client-image:your-pinned-version
+  #   volumes:
+  #     - ${AWS_MCP_EXPORT_DIR}:/tmp/aws-mcp:ro
+  #   networks:
+  #     - mcp
+  #   depends_on:
+  #     aws-mcp:
+  #       condition: service_healthy
+  # Configure that client to use http://aws-mcp:8000/mcp.
+
+networks:
+  mcp:

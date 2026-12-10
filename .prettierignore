@@ -1,0 +1,5 @@
+# Prettier owns Markdown and YAML; Python uses Ruff.
+**/*
+!**/
+!**/*.yml
+!**/*.md

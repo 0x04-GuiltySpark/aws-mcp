@@ -1,0 +1,12 @@
+blank_issues_enabled: false
+
+contact_links:
+  # --
+  - name: Community Support & Questions (Discord)
+    url: https://streamingtech.co.nz/discord
+    about: Get help configuring the container, AWS IAM profiles and MCP clients.
+
+  # --
+  - name: Documentation
+    url: https://github.com/Streaming-Tech/aws-mcp/blob/master/README.md
+    about: Read the setup instructions, IAM configuration guide and troubleshooting table.

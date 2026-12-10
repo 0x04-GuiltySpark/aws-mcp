@@ -1,0 +1,407 @@
+"""Private Streamable HTTP MCP endpoint for explicitly selected AWS identities."""
+
+import asyncio
+import json
+import logging
+import os
+import socket
+import time
+from contextlib import asynccontextmanager
+from threading import BoundedSemaphore
+
+import botocore.session
+import uvicorn
+from botocore.exceptions import BotoCoreError, ClientError, ParamValidationError
+from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
+from mcp.types import CallToolResult, TextContent, ToolAnnotations
+from pydantic import ValidationError
+from starlette.responses import JSONResponse
+
+from src.configuration import INSECURE_TLS_WARNING, Profiles, ServiceError, Settings
+from src.exports import Exports
+from src.http_boundary import SanitisedHTTP
+from src.queries import Queries, Query
+from src.security import Redactor, configure_logging
+from src.sessions import Sessions
+
+DEFAULT_PORT = 8000
+logger = logging.getLogger("aws_mcp")
+
+
+def parse_port(raw: str | None = None) -> int:
+    value = os.environ.get("PORT", str(DEFAULT_PORT)) if raw is None else raw
+    value = value.strip()
+    if not value.isdigit():
+        raise ValueError("PORT must be an integer between 1 and 65535.")
+    port = int(value)
+    if not 1 <= port <= 65535:
+        raise ValueError("PORT must be an integer between 1 and 65535.")
+    return port
+
+
+def parse_allowed_hosts(port: int, raw: str | None = None) -> tuple[list[str], list[str]]:
+    hostname = socket.gethostname()
+    extra = os.environ.get("AWS_MCP_ALLOWED_HOSTS", "") if raw is None else raw
+    hosts = [f"{hostname}:{port}", "localhost:*", "127.0.0.1:*"]
+    origins = [f"http://{hostname}:{port}", "http://localhost:*", "http://127.0.0.1:*"]
+    for item in extra.split(","):
+        entry = item.strip()
+        if not entry:
+            continue
+        host_port = entry if ":" in entry else f"{entry}:{port}"
+        if host_port not in hosts:
+            hosts.append(host_port)
+        origin = f"http://{host_port}"
+        if origin not in origins:
+            origins.append(origin)
+    return hosts, origins
+
+
+class Service:
+    def __init__(self, settings: Settings, profiles: Profiles, redactor: Redactor):
+        self.settings = settings
+        self.redactor = redactor
+        self.profiles = profiles
+        self.sessions = Sessions(settings, profiles, redactor)
+        self.exports = Exports(settings)
+        self.queries = Queries(settings, self.sessions, redactor, self.exports)
+        self.capacity = BoundedSemaphore(settings.max_concurrency)
+        self.sdk = botocore.session.Session()
+        self.sdk.set_config_variable("config_file", "/dev/null")
+        self.sdk.set_config_variable("credentials_file", "/dev/null")
+
+    def result(self, value, error=False):
+        safe = self.redactor.data(value)
+        return CallToolResult(
+            isError=error,
+            content=[TextContent(type="text", text=json.dumps(safe, ensure_ascii=False))],
+            structuredContent=safe,
+        )
+
+    async def invoke(self, action, **context):
+        if not self.capacity.acquire(blocking=False):
+            return self.result(
+                {
+                    "error": {
+                        "code": "SERVICE_BUSY",
+                        "message": "Concurrency limit reached; retry when current queries finish.",
+                        "execution_started": False,
+                    }
+                },
+                True,
+            )
+        started = time.monotonic()
+        try:
+            value = await asyncio.to_thread(action)
+            if "query" in value:
+                context = value["query"]
+            elif "session_id" in value:
+                context |= {
+                    key: value[key]
+                    for key in ("session_id", "profile", "account", "region")
+                    if key in value
+                }
+            logger.info("query=%s duration=%.3fs status=ok", context, time.monotonic() - started)
+            return self.result(value)
+        except ServiceError as error:
+            details = {"code": error.code, "message": str(error)} | error.details
+        except ClientError as error:
+            response = error.response
+            details = {
+                "code": "AWS_ERROR",
+                "aws_code": response["Error"]["Code"],
+                "message": response["Error"]["Message"],
+                "request_id": response.get("ResponseMetadata", {}).get("RequestId"),
+                "http_status": response.get("ResponseMetadata", {}).get("HTTPStatusCode"),
+            }
+        except (ValidationError, ParamValidationError) as error:
+            details = {"code": "INVALID_ARGUMENT", "message": str(error)}
+        except BotoCoreError as error:
+            details = {
+                "code": "AWS_SDK_ERROR",
+                "message": str(error),
+                "execution_status": "uncertain; do not automatically replay",
+            }
+        except Exception:
+            # Unexpected exceptions can contain SDK request objects or private config.
+            details = {
+                "code": "INTERNAL_ERROR",
+                "message": "Request failed unexpectedly; no automatic operation replay was attempted.",
+            }
+        finally:
+            # Cancellation does not release capacity while a worker is still issuing AWS calls.
+            # invoke is shielded at the tool boundary below.
+            self.capacity.release()
+        if context.get("session_id"):
+            try:
+                identity = self.sessions.info(context["session_id"])
+                context |= {key: identity[key] for key in ("profile", "account", "arn")}
+                if not context.get("region"):
+                    context["region"] = identity["region"]
+            except ServiceError:
+                pass
+        logger.warning(
+            "query=%s duration=%.3fs error=%s", context, time.monotonic() - started, details
+        )
+        result = {"error": details, "query": context}
+        if context.get("verify") is False:
+            result["warnings"] = [INSECURE_TLS_WARNING]
+        return self.result(result, True)
+
+    def operations(self, service: str, operation: str | None):
+        model = self.sdk.get_service_model(service)
+        if operation is None:
+            return {"service": service, "operations": model.operation_names}
+        if operation not in model.operation_names:
+            raise ServiceError(
+                "INVALID_OPERATION", "Select an SDK operation name from aws_list_operations."
+            )
+        selected = model.operation_model(operation)
+        return {
+            "service": service,
+            "operation": operation,
+            "input": describe_shape(selected.input_shape),
+        }
+
+
+def describe_shape(shape, depth=0):
+    if shape is None:
+        return None
+    result = {"type": shape.type_name}
+    if depth >= 5:
+        return result | {"shape": shape.name}
+    if shape.type_name == "structure":
+        result["required"] = shape.required_members
+        result["members"] = {
+            name: describe_shape(member, depth + 1) for name, member in shape.members.items()
+        }
+    elif shape.type_name == "list":
+        result["items"] = describe_shape(shape.member, depth + 1)
+    elif shape.type_name == "map":
+        result["keys"] = describe_shape(shape.key, depth + 1)
+        result["values"] = describe_shape(shape.value, depth + 1)
+    if "enum" in shape.metadata:
+        result["enum"] = shape.metadata["enum"]
+    return result
+
+
+def create_mcp(service: Service, port: int = DEFAULT_PORT, allowed_hosts_raw: str | None = None):
+    @asynccontextmanager
+    async def lifespan(mcp):
+        async def maintenance():
+            while True:
+                try:
+                    await asyncio.to_thread(service.exports.cleanup)
+                    service.sessions.list()
+                except OSError:
+                    logger.warning(
+                        "Export maintenance failed; check directory permissions and storage."
+                    )
+                await asyncio.sleep(min(60, service.settings.export_retention))
+
+        task = asyncio.create_task(maintenance())
+        try:
+            yield {}
+        finally:
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+    allowed_hosts, allowed_origins = parse_allowed_hosts(port, allowed_hosts_raw)
+    mcp = FastMCP(
+        "aws",
+        stateless_http=True,
+        json_response=True,
+        lifespan=lifespan,
+        instructions="Select an explicit profile with aws_open_session and retain its verified identity. Every AWS query requires session_id. SESSION_NOT_FOUND/SESSION_EXPIRED requires reopening that profile and verifying identity. Never replay an operation with uncertain execution status. For large investigations use output=file and analyse the returned JSONL path locally. AWS IAM governs permitted operations. TLS verification defaults to True for every request. verify=False is insecure and not recommended; use it only with explicit operator approval covering the request and operator_approved=True. This acknowledgement does not grant approval. Never fall back automatically in the server.",
+        transport_security=TransportSecuritySettings(
+            enable_dns_rebinding_protection=True,
+            allowed_hosts=allowed_hosts,
+            allowed_origins=allowed_origins,
+        ),
+    )
+    inspection = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=True)
+
+    async def run(action, **context):
+        # An HTTP disconnect must not make an in-flight thread look finished.
+        return await asyncio.shield(service.invoke(action, **context))
+
+    @mcp.tool(annotations=inspection)
+    async def aws_list_profiles() -> CallToolResult:
+        """Discover eligible named direct AssumeRole profiles; source credentials stay private."""
+        return await run(
+            lambda: {
+                "profiles": [profile.metadata() for profile in service.profiles.read().values()]
+            }
+        )
+
+    @mcp.tool()
+    async def aws_open_session(profile: str) -> CallToolResult:
+        """Open an explicitly selected profile and verify account/role using STS."""
+        return await run(lambda: service.sessions.open(profile), profile=profile)
+
+    @mcp.tool(annotations=inspection)
+    async def aws_list_sessions() -> CallToolResult:
+        """List active AWS sessions and their verified identities."""
+        return await run(lambda: {"sessions": service.sessions.list()})
+
+    @mcp.tool(annotations=inspection)
+    async def aws_session_info(session_id: str) -> CallToolResult:
+        """Inspect one explicit session; expired sessions must be reopened explicitly."""
+        return await run(lambda: service.sessions.info(session_id), session_id=session_id)
+
+    @mcp.tool()
+    async def aws_close_session(session_id: str) -> CallToolResult:
+        """Close one explicit AWS session and release cached SDK clients."""
+        return await run(lambda: service.sessions.close(session_id), session_id=session_id)
+
+    @mcp.tool(annotations=inspection)
+    async def aws_list_regions(session_id: str, region: str | None = None) -> CallToolResult:
+        """Query EC2 DescribeRegions with the selected role; IAM denials are returned."""
+        return await run(
+            lambda: service.queries.call(
+                Query(
+                    session_id=session_id, service="ec2", operation="DescribeRegions", region=region
+                )
+            ),
+            session_id=session_id,
+            service="ec2",
+            operation="DescribeRegions",
+        )
+
+    @mcp.tool(annotations=inspection)
+    async def aws_list_services() -> CallToolResult:
+        """List services in the installed SDK without querying an AWS account."""
+        return await run(lambda: {"services": service.sdk.get_available_services()})
+
+    @mcp.tool(annotations=inspection)
+    async def aws_list_operations(
+        service_name: str, operation: str | None = None
+    ) -> CallToolResult:
+        """List SDK operation names, or inspect a selected operation's input shape."""
+        return await run(
+            lambda: service.operations(service_name, operation),
+            service=service_name,
+            operation=operation,
+        )
+
+    @mcp.tool(
+        annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True)
+    )
+    async def aws_call(request: Query) -> CallToolResult:
+        """Execute an SDK operation under session_id. IAM is the authority. inline returns bounded pages; paginated returns one bounded SDK page; file streams sanitised JSONL pages to the shared export directory. Pass continuation_token with the same query to continue. max_results counts the SDK paginator's primary result collection; max_bytes bounds encoded page data. Native pagination parameters remain usable for operations without SDK paginators. verify defaults to True; verify=False is insecure and requires explicit operator approval and operator_approved=True for this request. Responses warn when verification is disabled; it never persists to subsequent requests."""
+        return await run(
+            lambda: service.queries.call(request),
+            session_id=request.session_id,
+            service=request.service,
+            operation=request.operation,
+            region=request.region,
+            verify=request.verify,
+            operator_approved=request.operator_approved,
+        )
+
+    @mcp.tool(
+        annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True)
+    )
+    async def aws_batch_call(requests: list[dict]) -> CallToolResult:
+        """Execute bounded independent queries across explicit sessions; preserve partial failures. Each item defaults to verify=True. verify=False is insecure and requires explicit operator approval and operator_approved=True on that item; warnings are returned per item."""
+        if not requests or len(requests) > service.settings.batch_max_calls:
+            return service.result(
+                {
+                    "error": {
+                        "code": "BATCH_LIMIT",
+                        "message": f"Supply 1–{service.settings.batch_max_calls} requests.",
+                    }
+                },
+                True,
+            )
+        # Bound orchestration as well as SDK execution. Preserve input ordering and index.
+        semaphore = asyncio.Semaphore(service.settings.max_concurrency)
+        response_bytes = 0
+
+        async def item(index, request):
+            nonlocal response_bytes
+            async with semaphore:
+                result = await run(
+                    lambda: service.queries.call(Query.model_validate(request)),
+                    index=index,
+                    session_id=request.get("session_id"),
+                    service=request.get("service"),
+                    operation=request.get("operation"),
+                    region=request.get("region"),
+                    verify=request.get("verify", True),
+                    operator_approved=request.get("operator_approved", False),
+                )
+                encoded_bytes = len(service.redactor.encode(result.structuredContent))
+                if response_bytes + encoded_bytes > 16 * 1024 * 1024:
+                    limited = {
+                        "error": {
+                            "code": "BATCH_RESPONSE_LIMIT",
+                            "message": "Combined batch data exceeds 16 MiB. Use file output or smaller batches; this request has already executed.",
+                        },
+                        "query": result.structuredContent.get("query", {}),
+                    }
+                    if "warnings" in result.structuredContent:
+                        limited["warnings"] = result.structuredContent["warnings"]
+                    result = service.result(limited, True)
+                    encoded_bytes = len(service.redactor.encode(result.structuredContent))
+                response_bytes += encoded_bytes
+                return {
+                    "index": index,
+                    "is_error": result.isError,
+                    "result": result.structuredContent,
+                }
+
+        return service.result(
+            {
+                "results": await asyncio.gather(
+                    *(item(index, request) for index, request in enumerate(requests))
+                )
+            }
+        )
+
+    @mcp.custom_route("/health", methods=["GET"])
+    async def health(request):
+        return JSONResponse({"status": "ok"})
+
+    return mcp
+
+
+def create_app(service: Service, port: int = DEFAULT_PORT, allowed_hosts_raw: str | None = None):
+    mcp = create_mcp(service, port=port, allowed_hosts_raw=allowed_hosts_raw)
+    return SanitisedHTTP(
+        mcp.streamable_http_app(),
+        service.redactor,
+        max_bytes=None,
+        add_structured_tool_error=True,
+    )
+
+
+def main():
+    redactor = Redactor()
+    configure_logging(redactor)
+    try:
+        port = parse_port()
+        settings = Settings.from_env()
+        profiles = Profiles(redactor)
+        profiles.read()  # Register source credentials before accepting requests or logging errors.
+        service = Service(settings, profiles, redactor)
+        uvicorn.run(
+            create_app(service, port=port),
+            host="0.0.0.0",
+            port=port,
+            log_config=None,
+            access_log=False,
+        )
+    except Exception:
+        logger.error(
+            "AWS MCP startup failed; check dedicated AWS files, settings and export-directory ownership. No private configuration printed."
+        )
+        raise SystemExit(1) from None
+
+
+if __name__ == "__main__":
+    main()
