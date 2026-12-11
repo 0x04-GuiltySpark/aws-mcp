@@ -15,4 +15,10 @@ Follow the Ruff and pytest configuration in `pyproject.toml`: Python 3.12+, LF l
 
 Before publishing a branch or PR, review every proposed commit for code quality and plain language, including identifiers, comments, documentation, test names and commit messages. Describe the actual operation or behaviour and remove vague claims and unnecessary terminology. Keep PR descriptions brief and focused on the problem and solution.
 
-Keep implementation, documentation and tests independent of specific customers, deployment names and real AWS account IDs or credentials. Preserve dedicated-file credential isolation, no ambient providers, no SDK wire logging, explicit session verification, TLS `verify=true` defaults with isolated client caches, streaming SSE pass-through in `SanitisedHTTP`, no-retry SDK semantics and symlink-safe export writes.
+Keep the implementation, documentation, examples, tests, tool descriptions and MCP server instructions independent of specific customers, deployments, agent harnesses, skills and operational workflows.
+
+Document service capabilities, configuration, tool contracts, permissions, technical usage and security boundaries. Business rules, monitoring thresholds, reporting formats, escalation policies, scheduled tasks and organisation-specific workflows belong in the consuming application.
+
+Do not assume that MCP clients have shell access, local filesystem access, persistent memory or an interactive human operator. Document any optional capabilities that require these features separately.
+
+Keep tests and examples free of real AWS account IDs or credentials. Preserve dedicated-file credential isolation, no ambient providers, no SDK wire logging, explicit session verification, TLS `verify=true` defaults with isolated client caches, streaming SSE pass-through in `SanitisedHTTP`, no-retry SDK semantics and symlink-safe export writes.

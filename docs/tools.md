@@ -37,7 +37,7 @@ All AWS account operations require an explicit `session_id` returned by `aws_ope
 
 - **`inline`:** Collects SDK pages up to `max_results`, `max_bytes` (max `16 MiB`) or `AWS_MCP_REQUEST_TIMEOUT`. Returns `pages`, `pages_returned`, `complete`, and a `continuation_token` if more data remains.
 - **`paginated`:** Returns at most one SDK page and a `continuation_token` if further pages exist.
-- **`file`:** Streams sanitised pages line-by-line into a private `0600` JSONL file inside `/tmp/aws-mcp` (without symlinks or overwrites) and returns `file` metadata (`path`, `bytes`, `format`) using `AWS_MCP_CLIENT_EXPORT_DIR`. Each JSONL line is `{"data": <aws-page>}` so clients can inspect exports with bounded commands such as `jq -c '.data.Reservations[]?.Instances[]? | {InstanceId, State}' <path>`.
+- **`file` (optional; requires a shared export directory):** Streams sanitised pages line-by-line into a private `0600` JSONL file inside the configured container export directory (without symlinks or overwrites) and returns `file` metadata (`path`, `bytes`, `format`) using `AWS_MCP_CLIENT_EXPORT_DIR`. Clients without shared filesystem access should use `inline` or `paginated`. Each JSONL line is `{"data": <aws-page>}` (for example, local inspection with `jq -c '.data.Reservations[]?.Instances[]? | {InstanceId, State}' <path>`).
 - **Operations without SDK paginators:** Return `pagination: "native_parameters"` and preserve native next-token fields unchanged in response data.
 - **Continuation tokens:** May be reused after reopening the same profile/role in a new session, but cannot cross accounts, roles, regions, operations or parameters.
 

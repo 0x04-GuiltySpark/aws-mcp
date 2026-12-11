@@ -1,8 +1,8 @@
 # Streaming Tech AWS MCP
 
-Connect an MCP client to one or more AWS accounts over stateless Streamable HTTP. Source credentials stay inside the container in read-only dedicated AWS files; agents open explicit named `AssumeRole` sessions verified with STS, run bounded Boto3 SDK queries across accounts and regions, and stream large result sets to private JSONL files for local inspection.
+Connect an MCP client to one or more AWS accounts over stateless Streamable HTTP. Source credentials stay inside the container in read-only dedicated AWS files; clients open explicit named `AssumeRole` sessions verified with STS, run bounded Boto3 SDK queries across accounts and regions, and optionally stream large result sets to private JSONL files in a shared export directory.
 
-The service runs in Docker as a non-root user with a read-only root filesystem, enforces credential redaction across tool results, exports and logs, and requires no AWS credentials or AWS CLI inside the agent container.
+The service runs in Docker as a non-root user with a read-only root filesystem, enforces credential redaction across tool results, exports and logs, and requires no AWS credentials or AWS CLI inside the client container.
 
 ## Requirements
 
@@ -15,18 +15,18 @@ The service runs in Docker as a non-root user with a read-only root filesystem, 
 
 AWS publishes official MCP tooling — including the [Open Source MCP Servers for AWS](https://awslabs.github.io/mcp/) ([awslabs/mcp](https://github.com/awslabs/mcp), such as `aws-api-mcp-server`) and the unified managed **AWS MCP Server** (part of the Agent Toolkit for AWS). Those projects are well suited to developer workstations with local AWS CLI profiles, documentation lookups and curated service workflows.
 
-Streaming Tech AWS MCP exists for a different operational model: running coding agents inside isolated containers across multiple AWS accounts without ever giving the agent shell access to AWS credentials or allowing an implicit default account to be queried by mistake.
+Streaming Tech AWS MCP exists for a different operational model: a containerised MCP service providing isolated AWS credentials, explicit account selection and bounded SDK operations to compatible MCP clients without exposing AWS credentials in the client environment or allowing an implicit default account to be queried by mistake.
 
 | Dimension | Streaming Tech AWS MCP | Official AWS MCP tooling (`awslabs/mcp` / AWS MCP Server) |
 | --- | --- | --- |
-| **Credential isolation** | **Pro:** Static source credentials are mounted read-only only inside the sidecar; the agent container has no `~/.aws`, env vars or IMDS access, and refreshed STS tokens are redacted from responses, exports and logs. | **Con (local stdio):** Local servers such as `aws-api-mcp-server` typically run inside the client/agent environment using local `~/.aws` or ambient credentials. Managed SigV4/OAuth endpoints improve isolation but require a local AWS CLI/proxy or browser OAuth setup. |
+| **Credential isolation** | **Pro:** Static source credentials are mounted read-only only inside the sidecar; the client environment has no `~/.aws`, env vars or IMDS access, and refreshed STS tokens are redacted from responses, exports and logs. | **Con (local stdio):** Local servers such as `aws-api-mcp-server` typically run inside the client environment using local `~/.aws` or ambient credentials. Managed SigV4/OAuth endpoints improve isolation but require a local AWS CLI/proxy or browser OAuth setup. |
 | **Multi-account safety** | **Pro:** Every account query requires an explicit `session_id` returned by `aws_open_session(profile)` and verified via `sts:GetCallerIdentity`. Default and source-only profiles are rejected, multiple accounts can stay open concurrently without colliding, and continuation tokens are bound to account, role, region and parameters. | **Con:** Local profile selection often relies on a single configured profile or CLI `--profile` flags where ambient defaults can leak across commands unless carefully wrapped. |
-| **Large datasets & context limits** | **Pro:** Bounded `inline`, `paginated` and `file` modes stream multi-gigabyte results page-at-a-time to private `0600` JSONL files (up to 4 GiB) so agents inspect large inventories locally with `jq` instead of overflowing model context. | **Con:** Responses are returned inline through MCP tool output, which can truncate or saturate context windows on large account inventories. |
-| **Deployment & client support** | **Pro:** Single hardened, multi-architecture (AMD64/ARM64) Streamable HTTP Docker container that works across any HTTP-capable MCP client (Codex, Claude Code, Antigravity, etc.) with stateless reconnects across restarts. | **Mixed:** Official open-source servers are split across many per-service stdio packages (`uvx`); the managed AWS MCP Server requires OAuth or a SigV4 proxy. |
+| **Large datasets & context limits** | **Pro:** Bounded `inline`, `paginated` and optional `file` modes control response size; deployments with a shared export directory can stream results page-at-a-time to private `0600` JSONL files (up to 4 GiB) instead of returning large inventories inline. | **Con:** Responses are returned inline through MCP tool output, which can truncate or saturate context windows on large account inventories. |
+| **Deployment & client support** | **Pro:** Single hardened, multi-architecture (AMD64/ARM64) Streamable HTTP Docker container compatible with any Streamable HTTP MCP client, with stateless reconnects across restarts. | **Mixed:** Official open-source servers are split across many per-service stdio packages (`uvx`); the managed AWS MCP Server requires OAuth or a SigV4 proxy. |
 | **Authentication methods** | **Con:** Intentionally supports only direct static-key `AssumeRole` (`role_arn` + `source_profile`). No AWS SSO / IAM Identity Center, MFA prompts, `credential_process`, web identity or instance metadata. | **Pro:** Supports standard AWS CLI authentication including IAM Identity Center (`aws sso login`), OAuth, MFA and custom credential processes. |
 | **Tool surface & guidance** | **Con:** Exposes raw Boto3 SDK discovery (`aws_list_services`, `aws_list_operations`) and execution (`aws_call`, `aws_batch_call`) with no bundled AWS documentation search or curated Terraform/CDK/CFN wizards. | **Pro:** Includes AWS documentation search, curated service-specific tools (Cost Explorer, CloudFormation, EKS, Diagrams, etc.) and CLI command guidance. |
 
-Choose the official AWS MCP tooling when you want interactive local workstation workflows, AWS SSO/OAuth sign-in or bundled AWS documentation and service wizards. Choose Streaming Tech AWS MCP when you run containerised or multi-account agents that need strict credential isolation, explicit account attribution and bounded JSONL exports.
+Choose the official AWS MCP tooling when you want interactive local workstation workflows, AWS SSO/OAuth sign-in or bundled AWS documentation and service wizards. Choose Streaming Tech AWS MCP when you run containerised or multi-account MCP clients that need strict credential isolation, explicit account attribution and bounded SDK operations.
 
 ## Configure AWS authentication
 
@@ -125,7 +125,7 @@ Keep `.env` and `AWS_MCP_CONFIG_DIR` private and outside source control (`chmod 
 
 ### Run on a Docker host
 
-Use [docker-compose.yml](docker-compose.yml) when your MCP client runs on the host. It publishes the port on loopback so your host agent can connect to **`http://127.0.0.1:8000/mcp`**.
+Use [docker-compose.yml](docker-compose.yml) when your MCP client runs on the host. It publishes the port on loopback so your host client can connect to **`http://127.0.0.1:8000/mcp`**.
 
 ```bash
 docker compose up -d
@@ -133,7 +133,7 @@ docker compose up -d
 
 ### Run as a sidecar
 
-Use [docker-compose.sidecar.yml](docker-compose.sidecar.yml) when your agent runs in a Docker stack. Attach the agent to the template's private `mcp` network, mount the shared export directory into the agent container, and connect to **`http://aws-mcp:8000/mcp`**. The template sets `hostname: aws-mcp` so DNS rebinding protection accepts the service DNS name.
+Use [docker-compose.sidecar.yml](docker-compose.sidecar.yml) when your MCP client runs in a Docker stack. Attach the client to the template's private `mcp` network and connect to **`http://aws-mcp:8000/mcp`**. Mounting the export directory into the client container is optional and only required if the client uses `output="file"`; clients without shared filesystem access can use `inline` or `paginated` output. The template sets `hostname: aws-mcp` so DNS rebinding protection accepts the service DNS name.
 
 ```bash
 docker compose -f docker-compose.sidecar.yml up -d
@@ -190,7 +190,7 @@ For a sidecar deployment, check `/health` from the shared client network; the ex
 
 ## Tools and troubleshooting
 
-Connected agents receive server instructions and ten tools covering profile discovery, session lifecycle, offline SDK discovery, single calls and bounded batch calls. See the [tools guide](docs/tools.md) for input contracts, output modes, TLS override rules and error codes.
+Connected MCP clients receive server instructions and ten tools covering profile discovery, session lifecycle, offline SDK discovery, single calls and bounded batch calls. See the [tools guide](docs/tools.md) for input contracts, output modes, TLS override rules and error codes.
 
 | Symptom | Check |
 | --- | --- |
