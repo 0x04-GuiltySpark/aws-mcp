@@ -3,18 +3,51 @@
 import sys
 from pathlib import Path
 
+import boto3
 import uvicorn
+from botocore.stub import Stubber
 
 from server import Service, create_app
 from src import sessions
 from src.configuration import Profiles, Settings
 from src.security import Redactor, configure_logging
-from tests.conftest import stubbed_session
+
+ASSUMED_KEY = "ASIA" + "A" * 16
+ASSUMED_SECRET = "assumed-secret-" + "a" * 30
+ASSUMED_TOKEN = "assumed-session-token-" + "t" * 30
+
+
+def _stubbed_session(profile, settings):
+    sdk = boto3.Session(
+        aws_access_key_id=ASSUMED_KEY,
+        aws_secret_access_key=ASSUMED_SECRET,
+        aws_session_token=ASSUMED_TOKEN,
+        region_name="eu-west-1",
+    )
+    account = profile.role["role_arn"].split(":")[4]
+    client = sdk.client("sts")
+    stub = Stubber(client)
+    for _ in range(2):
+        stub.add_response(
+            "get_caller_identity",
+            {
+                "Account": account,
+                "Arn": f"arn:aws:sts::{account}:assumed-role/ReadOnly/test",
+                "UserId": "test",
+            },
+        )
+    stub.activate()
+    original = sdk.client
+    sdk.client = lambda service, **kwargs: (
+        client if service == "sts" else original(service, **kwargs)
+    )
+    return sdk
+
 
 port = int(sys.argv[3])
 redactor = Redactor()
 configure_logging(redactor)
-sessions.assumed_session = stubbed_session
+sessions.assumed_session = _stubbed_session
 service = Service(
     Settings(export_dir=Path(sys.argv[2])), Profiles(redactor, Path(sys.argv[1])), redactor
 )

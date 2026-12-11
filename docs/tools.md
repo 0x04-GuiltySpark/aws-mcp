@@ -70,6 +70,8 @@ All AWS account operations require an explicit `session_id` returned by `aws_ope
 | `RESPONSE_LIMIT` | Single AWS page exceeds `max_bytes`; increase `max_bytes`, narrow filters or use `output="file"` |
 | `RESULT_LIMIT` | Non-paginated operation returned more items than `max_results` |
 | `UNSUPPORTED_STREAM` | AWS operation returned a streaming body |
+| `EXPORT_QUOTA` | Export directory reached `AWS_MCP_EXPORT_MAX_FILES` or `AWS_MCP_EXPORT_TOTAL_MAX_BYTES` (`execution_started: false`) |
+| `EXPORT_LIMIT` | Single export write exceeded its reserved `AWS_MCP_EXPORT_MAX_BYTES` limit |
 | `EXPORT_ERROR` | Export directory write failed or path changed during writing |
 | `BATCH_LIMIT` | `aws_batch_call` received zero or more than `AWS_MCP_BATCH_MAX_CALLS` items |
 | `BATCH_RESPONSE_LIMIT` | Combined batch output exceeded `16 MiB` (item already executed) |

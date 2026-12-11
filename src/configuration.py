@@ -10,6 +10,10 @@ from src.security import CREDENTIAL_FIELDS, Redactor
 
 AWS_DIRECTORY = Path("/config/.aws")
 EXPORT_DIR = Path("/tmp/aws-mcp")
+EXPORT_MAX_BYTES_CEILING = 4 * 1024**3
+EXPORT_TOTAL_MAX_BYTES_CEILING = 16 * 1024**3
+EXPORT_MAX_FILES_CEILING = 1000
+EXPORT_RETENTION_CEILING = 2592000
 INSECURE_TLS_WARNING = (
     "WARNING: verify=False disables TLS certificate verification for this request. "
     "This is not recommended and could expose AWS requests and responses to interception. "
@@ -26,14 +30,19 @@ class ServiceError(Exception):
         self.details = details
 
 
-def parse_export_dir(raw: str | None = None) -> Path:
-    value = os.environ.get("AWS_MCP_CLIENT_EXPORT_DIR", "") if raw is None else raw
+def parse_export_dir(
+    raw: str | None = None,
+    *,
+    env_var: str = "AWS_MCP_CLIENT_EXPORT_DIR",
+    default: Path = EXPORT_DIR,
+) -> Path:
+    value = os.environ.get(env_var, "") if raw is None else raw
     value = value.strip()
     if not value:
-        return EXPORT_DIR
+        return default
     path = Path(value)
     if not path.is_absolute() or ".." in path.parts:
-        raise ValueError("AWS_MCP_CLIENT_EXPORT_DIR must be an absolute path without '..'.")
+        raise ValueError(f"{env_var} must be an absolute path without '..'.")
     return path
 
 
@@ -49,6 +58,9 @@ class Settings:
     export_dir: Path = EXPORT_DIR
     client_export_dir: Path = EXPORT_DIR
     export_retention: int = 86400
+    export_max_bytes: int = 256 * 1024**2
+    export_total_max_bytes: int = 4 * 1024**3
+    export_max_files: int = 64
 
     @classmethod
     def from_env(cls):
@@ -62,14 +74,21 @@ class Settings:
             "request_timeout": 300,
             "max_concurrency": 32,
             "batch_max_calls": 100,
-            "export_retention": 2592000,
+            "export_retention": EXPORT_RETENTION_CEILING,
+            "export_max_bytes": EXPORT_MAX_BYTES_CEILING,
+            "export_total_max_bytes": EXPORT_TOTAL_MAX_BYTES_CEILING,
+            "export_max_files": EXPORT_MAX_FILES_CEILING,
         }
         for name, ceiling in ceilings.items():
             value = int(os.environ.get(f"AWS_MCP_{name.upper()}", getattr(defaults, name)))
             if not 1 <= value <= ceiling:
                 raise ValueError(f"AWS_MCP_{name.upper()} must be between 1 and {ceiling}.")
             values[name] = value
-        values["client_export_dir"] = parse_export_dir()
+        export_dir = parse_export_dir(env_var="AWS_MCP_CONTAINER_EXPORT_DIR", default=EXPORT_DIR)
+        values["export_dir"] = export_dir
+        values["client_export_dir"] = parse_export_dir(
+            env_var="AWS_MCP_CLIENT_EXPORT_DIR", default=export_dir
+        )
         return cls(**values)
 
 

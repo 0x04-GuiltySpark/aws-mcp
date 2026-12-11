@@ -97,8 +97,12 @@ class Queries:
             )
         max_results = query.max_results or self.settings.query_max_results
         max_bytes = query.max_bytes or (
-            256 * 1024 * 1024 if query.output == "file" else self.settings.response_max_bytes
+            self.settings.export_max_bytes
+            if query.output == "file"
+            else self.settings.response_max_bytes
         )
+        if query.output == "file" and max_bytes > self.settings.export_max_bytes:
+            raise ServiceError("INVALID_LIMIT", "File output exceeds the configured export limit.")
         if query.output != "file" and max_bytes > INLINE_CEILING:
             raise ServiceError(
                 "INVALID_LIMIT",
@@ -158,7 +162,7 @@ class Queries:
             deadline = time.monotonic() + self.settings.request_timeout
             pages, paginator = self._pages(client, method, query, max_results, starting_token)
             if query.output == "file":
-                with self.exports.write() as (stream, name):
+                with self.exports.write(max_bytes) as (stream, name):
                     result = self._consume(
                         pages,
                         paginator,

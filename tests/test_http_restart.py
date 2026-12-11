@@ -13,9 +13,9 @@ from mcp.client.streamable_http import streamable_http_client
 from tests.conftest import SOURCE_SECRET
 
 # Allow for QEMU overhead when building and testing ARM64 images on AMD64 runners.
-STARTUP_TIMEOUT = 30.0
-SHUTDOWN_TIMEOUT = 15.0
-SSE_HEADER_TIMEOUT = 10.0
+STARTUP_TIMEOUT = 90.0
+SHUTDOWN_TIMEOUT = 30.0
+SSE_HEADER_TIMEOUT = 20.0
 
 
 def _free_port() -> int:
@@ -24,11 +24,15 @@ def _free_port() -> int:
         return listener.getsockname()[1]
 
 
-async def wait_ready(process, port):
+async def wait_ready(process, port, log_path: Path | None = None):
     deadline = time.monotonic() + STARTUP_TIMEOUT
     async with httpx.AsyncClient(trust_env=False) as client:
         while time.monotonic() < deadline:
-            assert process.poll() is None, "Fixture service exited before becoming ready"
+            if process.poll() is not None:
+                details = log_path.read_text() if log_path and log_path.exists() else ""
+                raise AssertionError(
+                    f"Fixture service exited before becoming ready (code={process.returncode}): {details}"
+                )
             try:
                 response = await client.get(f"http://127.0.0.1:{port}/health")
                 if response.status_code == 200:
@@ -36,7 +40,10 @@ async def wait_ready(process, port):
             except httpx.TransportError:
                 pass
             await asyncio.sleep(0.05)
-    raise AssertionError("Fixture service did not become ready")
+    details = log_path.read_text() if log_path and log_path.exists() else ""
+    raise AssertionError(
+        f"Fixture service did not become ready within {STARTUP_TIMEOUT}s: {details}"
+    )
 
 
 def stop(process):
@@ -76,7 +83,7 @@ async def test_same_mcp_client_reconnects_after_actual_service_restart(profile_f
 
         try:
             process = start()
-            await wait_ready(process, port)
+            await wait_ready(process, port, log_path)
             async with (
                 streamable_http_client(f"http://127.0.0.1:{port}/mcp") as (
                     reader,
@@ -111,7 +118,7 @@ async def test_same_mcp_client_reconnects_after_actual_service_restart(profile_f
                 assert invalid.isError and SOURCE_SECRET not in invalid.model_dump_json()
                 stop(process)
                 process = start()
-                await wait_ready(process, port)
+                await wait_ready(process, port, log_path)
                 # Reuse the original SDK transport and MCP client, without reinitialisation.
                 expired = await client.call_tool("aws_session_info", {"session_id": old_session})
                 assert expired.isError
