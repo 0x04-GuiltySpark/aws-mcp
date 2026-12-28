@@ -22,7 +22,7 @@ RESULT_CEILING = 10000000
 logger = logging.getLogger("aws_mcp")
 
 
-class Query(BaseModel):
+class _BaseQuery(BaseModel):
     model_config = ConfigDict(extra="forbid")
     session_id: str
     service: str
@@ -37,10 +37,18 @@ class Query(BaseModel):
         default=False,
         description="Acknowledge existing explicit operator approval for verify=False; this flag does not itself grant approval.",
     )
-    output: Literal["inline", "paginated", "file"] = "inline"
     max_results: int | None = Field(default=None, ge=1, le=RESULT_CEILING)
-    max_bytes: int | None = Field(default=None, ge=1024, le=FILE_CEILING)
     continuation_token: str | None = Field(default=None, max_length=32768)
+
+
+class Query(_BaseQuery):
+    output: Literal["inline", "paginated", "file"] = "inline"
+    max_bytes: int | None = Field(default=None, ge=1024, le=FILE_CEILING)
+
+
+class InlineQuery(_BaseQuery):
+    output: Literal["inline", "paginated"] = "inline"
+    max_bytes: int | None = Field(default=None, ge=1024, le=INLINE_CEILING)
 
 
 def operation_method(client, operation: str):
@@ -82,14 +90,25 @@ def check_result_count(value, max_results):
 
 class Queries:
     def __init__(
-        self, settings: Settings, sessions: Sessions, redactor: Redactor, exports: Exports
+        self,
+        settings: Settings,
+        sessions: Sessions,
+        redactor: Redactor,
+        exports: Exports | None,
     ):
         self.settings = settings
         self.sessions = sessions
         self.redactor = redactor
         self.exports = exports
 
-    def call(self, query: Query):
+    def call(self, query: Query | InlineQuery):
+        if query.output == "file" and (
+            not self.settings.enable_file_export or self.exports is None
+        ):
+            raise ServiceError(
+                "INVALID_ARGUMENT",
+                "File output is disabled; use inline or paginated output.",
+            )
         if not query.verify and not query.operator_approved:
             raise ServiceError(
                 "OPERATOR_APPROVAL_REQUIRED",
@@ -104,10 +123,12 @@ class Queries:
         if query.output == "file" and max_bytes > self.settings.export_max_bytes:
             raise ServiceError("INVALID_LIMIT", "File output exceeds the configured export limit.")
         if query.output != "file" and max_bytes > INLINE_CEILING:
-            raise ServiceError(
-                "INVALID_LIMIT",
-                "Inline responses are limited to 16 MiB. Use output=file for larger results.",
+            message = (
+                "Inline responses are limited to 16 MiB. Use output=file for larger results."
+                if self.settings.enable_file_export
+                else "Inline responses are limited to 16 MiB."
             )
+            raise ServiceError("INVALID_LIMIT", message)
         with self.sessions.use(query.session_id) as session:
             region = query.region or session.profile.role["region"]
             if not query.verify:
@@ -292,9 +313,14 @@ class Queries:
                     stop_reason = "PAGE_BOUNDARY" if query.output == "paginated" else "QUERY_BUDGET"
                 break
         if stop_reason == "RESPONSE_LIMIT" and not result["pages_returned"]:
+            message = (
+                "One AWS page exceeds max_bytes. Increase max_bytes, reduce max_results, apply AWS-side filters or use output=file."
+                if self.settings.enable_file_export
+                else "One AWS page exceeds max_bytes. Increase max_bytes, reduce max_results or apply AWS-side filters."
+            )
             raise ServiceError(
                 "RESPONSE_LIMIT",
-                "One AWS page exceeds max_bytes. Increase max_bytes, reduce max_results, apply AWS-side filters or use output=file.",
+                message,
                 max_bytes=max_bytes,
                 required_page_bytes=len(encoded),
                 query=metadata,

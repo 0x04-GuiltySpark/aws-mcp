@@ -110,7 +110,7 @@ Profile eligibility rules:
 
 Use the image `ghcr.io/streaming-tech/aws-mcp:latest`, published from [Streaming-Tech/aws-mcp](https://github.com/Streaming-Tech/aws-mcp).
 
-Create a writable export directory owned by UID/GID `1000` (`mkdir -m 700 -p /path/to/exports`) and a `.env` file next to your Compose file:
+Create a writable export directory owned by UID/GID `1000` (`mkdir -m 700 -p /path/to/exports`) unless you disable file exports with `AWS_MCP_ENABLE_FILE_EXPORT=false`, and create a `.env` file next to your Compose file:
 
 ```dotenv
 AWS_MCP_CONFIG_DIR=/path/to/private/.aws
@@ -133,7 +133,7 @@ docker compose up -d
 
 ### Run as a sidecar
 
-Use [docker-compose.sidecar.yml](docker-compose.sidecar.yml) when your MCP client runs in a Docker stack. Attach the client to the template's private `mcp` network and connect to **`http://aws-mcp:8000/mcp`**. Mounting the export directory into the client container is optional and only required if the client uses `output="file"`; clients without shared filesystem access can use `inline` or `paginated` output. The template sets `hostname: aws-mcp` so DNS rebinding protection accepts the service DNS name.
+Use [docker-compose.sidecar.yml](docker-compose.sidecar.yml) when your MCP client runs in a Docker stack. Attach the client to the template's private `mcp` network and connect to **`http://aws-mcp:8000/mcp`**. Mounting the export directory into the client container is optional and only required if the client uses `output="file"`; clients without shared filesystem access can use `inline` or `paginated` output. For remote or gateway deployments where no client shares an export directory, set `AWS_MCP_ENABLE_FILE_EXPORT=false` and omit the `/tmp/aws-mcp` volume mount so file output is neither advertised nor accepted. The template sets `hostname: aws-mcp` so DNS rebinding protection accepts the service DNS name.
 
 ```bash
 docker compose -f docker-compose.sidecar.yml up -d
@@ -151,6 +151,7 @@ Configuration is read at startup (except profile definitions in `/config/.aws`, 
 | --- | --- | --- |
 | `PORT` | `8000` | HTTP listening port (`1`–`65535`); Compose templates use it for host mapping and health |
 | `AWS_MCP_ALLOWED_HOSTS` | Unset | Optional comma-separated extra `host` or `host:port` values allowed by DNS rebinding protection |
+| `AWS_MCP_ENABLE_FILE_EXPORT` | `true` | Set `false` to disable `output="file"` completely (omits file export from tool schemas, descriptions, instructions and error guidance, and removes the export directory mount requirement) |
 | `AWS_MCP_CONTAINER_EXPORT_DIR` | `/tmp/aws-mcp` | Container-internal directory where private JSONL exports are written |
 | `AWS_MCP_CLIENT_EXPORT_DIR` | `AWS_MCP_CONTAINER_EXPORT_DIR` | Absolute path prefix reported to clients in `file.path` metadata for JSONL exports |
 | `AWS_MCP_MAX_SESSIONS` | `10` | Maximum simultaneous active `AssumeRole` sessions (`1`–`100`) |
@@ -194,7 +195,7 @@ Connected MCP clients receive server instructions and ten tools covering profile
 
 | Symptom | Check |
 | --- | --- |
-| Startup fails | Verify `/config/.aws/config` and `/config/.aws/credentials` are readable and `/tmp/aws-mcp` is writable by UID/GID `1000` |
+| Startup fails | Verify `/config/.aws/config` and `/config/.aws/credentials` are readable and (when `AWS_MCP_ENABLE_FILE_EXPORT=true`) `/tmp/aws-mcp` is writable by UID/GID `1000` |
 | `aws_list_profiles` is empty | Confirm sections use `[profile <name>]`, reference a non-default `source_profile` with `AKIA...` keys, and omit unsupported keys |
 | `SESSION_NOT_FOUND` / `SESSION_EXPIRED` | Reopen the explicitly selected profile with `aws_open_session` and verify identity; do not automatically replay uncertain writes |
 | STS read timeout on `aws_open_session` | Check outbound HTTPS connectivity and whether a host VPN is intercepting or dropping traffic to `sts.<region>.amazonaws.com` |
