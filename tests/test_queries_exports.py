@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import stat
 import time
 from dataclasses import replace
@@ -256,3 +257,93 @@ def test_native_page_size_is_preserved(service, opened):
             {"Bucket": "test-bucket", "MaxKeys": 3},
         )
         service.queries.call(request)
+
+
+async def test_disabled_file_export_omits_advertisement_and_skips_export_dir(
+    tmp_path, profile_files, monkeypatch
+):
+    from server import Service, create_mcp
+    from src import sessions
+    from src.configuration import Profiles
+    from src.security import Redactor
+    from tests.conftest import stubbed_session
+
+    monkeypatch.setattr(sessions, "assumed_session", stubbed_session)
+    missing_dir = tmp_path / "does-not-exist"
+    redactor = Redactor()
+    settings = Settings(enable_file_export=False, export_dir=missing_dir)
+    service = Service(settings, Profiles(redactor, profile_files), redactor)
+    assert service.exports is None
+    mcp = create_mcp(service)
+    assert not re.search(r"\bfiles?\b|\bexports?\b", mcp.instructions or "", re.IGNORECASE)
+
+    tools = await mcp.list_tools()
+    for tool in tools:
+        assert not re.search(r"\bfiles?\b|\bexports?\b", tool.description or "", re.IGNORECASE)
+    aws_call_tool = next(tool for tool in tools if tool.name == "aws_call")
+    schema_text = json.dumps(aws_call_tool.inputSchema)
+    assert not re.search(r"\bfiles?\b|\bexports?\b", schema_text, re.IGNORECASE)
+    query_def = aws_call_tool.inputSchema["$defs"]["InlineQuery"]
+    assert query_def["properties"]["output"]["enum"] == ["inline", "paginated"]
+    assert query_def["properties"]["max_bytes"]["anyOf"][0]["maximum"] == 16 * 1024 * 1024
+
+    opened = service.sessions.open("first")["session_id"]
+    try:
+        with pytest.raises(ServiceError) as direct_error:
+            service.queries.call(query(opened, output="file"))
+        assert direct_error.value.code == "INVALID_ARGUMENT"
+
+        with pytest.raises(ServiceError) as limit_error:
+            service.queries.call(query(opened, max_bytes=32 * 1024 * 1024))
+        assert limit_error.value.code == "INVALID_LIMIT"
+        assert "file" not in str(limit_error.value).lower()
+
+        with s3_stub(service, opened) as stub:
+            stub.add_response(
+                "list_objects_v2", {"Contents": [{"Key": "x" * 2000}], "IsTruncated": False}
+            )
+            with pytest.raises(ServiceError) as page_error:
+                service.queries.call(query(opened, max_bytes=1024))
+        assert page_error.value.code == "RESPONSE_LIMIT"
+        assert "file" not in str(page_error.value).lower()
+
+        batch = await mcp.call_tool(
+            "aws_batch_call",
+            {
+                "requests": [
+                    {
+                        "session_id": opened,
+                        "service": "s3",
+                        "operation": "ListObjectsV2",
+                        "parameters": {"Bucket": "test-bucket"},
+                        "output": "file",
+                    }
+                ]
+            },
+        )
+        assert batch.structuredContent["results"][0]["is_error"] is True
+        assert (
+            batch.structuredContent["results"][0]["result"]["error"]["code"] == "INVALID_ARGUMENT"
+        )
+
+        with s3_stub(service, opened) as stub:
+            stub.add_response(
+                "list_objects_v2", {"Contents": [{"Key": "ok"}], "IsTruncated": False}
+            )
+            inline = await mcp.call_tool(
+                "aws_call",
+                {
+                    "request": {
+                        "session_id": opened,
+                        "service": "s3",
+                        "operation": "ListObjectsV2",
+                        "parameters": {"Bucket": "test-bucket"},
+                        "output": "inline",
+                    }
+                },
+            )
+        assert not inline.isError
+        assert inline.structuredContent["pages"][0]["Contents"] == [{"Key": "ok"}]
+        assert not missing_dir.exists()
+    finally:
+        service.sessions.close(opened)

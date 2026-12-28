@@ -26,9 +26,9 @@ All AWS account operations require an explicit `session_id` returned by `aws_ope
 | `operation` | Required | AWS API name (`ListBuckets`) or Boto3 method name (`list_buckets`) |
 | `parameters` | `{}` | SDK operation parameters; `PaginationConfig` is rejected in favour of tool limits |
 | `region` | Profile region | Optional AWS region override for this call |
-| `output` | `inline` | `inline` (bounded pages), `paginated` (single SDK page), or `file` (JSONL export) |
+| `output` | `inline` | `inline` (bounded pages), `paginated` (single SDK page), or `file` (JSONL export, when `AWS_MCP_ENABLE_FILE_EXPORT=true`) |
 | `max_results` | `AWS_MCP_QUERY_MAX_RESULTS` | Primary result count cap (`1`–`10000000`) |
-| `max_bytes` | `AWS_MCP_RESPONSE_MAX_BYTES` (`256 MiB` for `file`) | Encoded data cap (`1024` bytes up to `16 MiB` inline or `4 GiB` for `file`) |
+| `max_bytes` | `AWS_MCP_RESPONSE_MAX_BYTES` (`256 MiB` for `file`) | Encoded data cap (`1024` bytes up to `16 MiB` inline, or `4 GiB` for `file` when enabled) |
 | `continuation_token` | `null` | Resume token cryptographically bound to account, role, region, operation and parameters |
 | `verify` | `true` | Strict boolean; `false` disables TLS certificate verification for this call only |
 | `operator_approved` | `false` | Strict boolean required alongside `verify=false` to acknowledge explicit operator approval |
@@ -37,7 +37,7 @@ All AWS account operations require an explicit `session_id` returned by `aws_ope
 
 - **`inline`:** Collects SDK pages up to `max_results`, `max_bytes` (max `16 MiB`) or `AWS_MCP_REQUEST_TIMEOUT`. Returns `pages`, `pages_returned`, `complete`, and a `continuation_token` if more data remains.
 - **`paginated`:** Returns at most one SDK page and a `continuation_token` if further pages exist.
-- **`file` (optional; requires a shared export directory):** Streams sanitised pages line-by-line into a private `0600` JSONL file inside the configured container export directory (without symlinks or overwrites) and returns `file` metadata (`path`, `bytes`, `format`) using `AWS_MCP_CLIENT_EXPORT_DIR`. Clients without shared filesystem access should use `inline` or `paginated`. Each JSONL line is `{"data": <aws-page>}` (for example, local inspection with `jq -c '.data.Reservations[]?.Instances[]? | {InstanceId, State}' <path>`).
+- **`file` (optional; requires `AWS_MCP_ENABLE_FILE_EXPORT=true` and a shared export directory):** Streams sanitised pages line-by-line into a private `0600` JSONL file inside the configured container export directory (without symlinks or overwrites) and returns `file` metadata (`path`, `bytes`, `format`) using `AWS_MCP_CLIENT_EXPORT_DIR`. Clients without shared filesystem access should use `inline` or `paginated`, or deploy with `AWS_MCP_ENABLE_FILE_EXPORT=false` so `file` is omitted from tool schemas and server instructions. Each JSONL line is `{"data": <aws-page>}` (for example, local inspection with `jq -c '.data.Reservations[]?.Instances[]? | {InstanceId, State}' <path>`).
 - **Operations without SDK paginators:** Return `pagination: "native_parameters"` and preserve native next-token fields unchanged in response data.
 - **Continuation tokens:** May be reused after reopening the same profile/role in a new session, but cannot cross accounts, roles, regions, operations or parameters.
 

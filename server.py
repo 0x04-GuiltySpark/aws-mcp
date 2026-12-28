@@ -21,7 +21,7 @@ from starlette.responses import JSONResponse
 from src.configuration import INSECURE_TLS_WARNING, Profiles, ServiceError, Settings
 from src.exports import Exports
 from src.http_boundary import SanitisedHTTP
-from src.queries import Queries, Query
+from src.queries import InlineQuery, Queries, Query
 from src.security import Redactor, configure_logging
 from src.sessions import Sessions
 
@@ -64,7 +64,7 @@ class Service:
         self.redactor = redactor
         self.profiles = profiles
         self.sessions = Sessions(settings, profiles, redactor)
-        self.exports = Exports(settings)
+        self.exports = Exports(settings) if settings.enable_file_export else None
         self.queries = Queries(settings, self.sessions, redactor, self.exports)
         self.capacity = BoundedSemaphore(settings.max_concurrency)
         self.sdk = botocore.session.Session()
@@ -187,20 +187,26 @@ def describe_shape(shape, depth=0):
 
 
 def create_mcp(service: Service, port: int = DEFAULT_PORT, allowed_hosts_raw: str | None = None):
-    service.exports.prune_expired()
+    file_export_enabled = service.settings.enable_file_export and service.exports is not None
+    if service.exports is not None:
+        service.exports.prune_expired()
 
     @asynccontextmanager
     async def lifespan(mcp):
         async def maintenance():
+            interval = (
+                min(60, service.settings.export_retention) if service.exports is not None else 60
+            )
             while True:
                 try:
-                    await asyncio.to_thread(service.exports.prune_expired)
+                    if service.exports is not None:
+                        await asyncio.to_thread(service.exports.prune_expired)
                     service.sessions.list()
                 except OSError:
                     logger.warning(
                         "Export maintenance failed; check directory permissions and storage."
                     )
-                await asyncio.sleep(min(60, service.settings.export_retention))
+                await asyncio.sleep(interval)
 
         task = asyncio.create_task(maintenance())
         try:
@@ -213,12 +219,26 @@ def create_mcp(service: Service, port: int = DEFAULT_PORT, allowed_hosts_raw: st
                 pass
 
     allowed_hosts, allowed_origins = parse_allowed_hosts(port, allowed_hosts_raw)
+    output_guidance = (
+        "Use inline or paginated output for clients without shared filesystem access. File output is available for deployments with a shared export directory."
+        if file_export_enabled
+        else "Use inline or paginated output."
+    )
     mcp = FastMCP(
         "aws",
         stateless_http=True,
         json_response=True,
         lifespan=lifespan,
-        instructions="Select an explicit profile with aws_open_session and retain its verified identity. Every AWS query requires session_id. SESSION_NOT_FOUND/SESSION_EXPIRED requires reopening that profile and verifying identity. Never replay an operation with uncertain execution status. Use inline or paginated output for clients without shared filesystem access. File output is available for deployments with a shared export directory. AWS IAM governs permitted operations. TLS verification defaults to True for every request. verify=False is insecure and not recommended; use it only with explicit operator approval covering the request and operator_approved=True. This acknowledgement does not grant approval. Never fall back automatically in the server.",
+        instructions=(
+            "Select an explicit profile with aws_open_session and retain its verified identity. "
+            "Every AWS query requires session_id. SESSION_NOT_FOUND/SESSION_EXPIRED requires "
+            "reopening that profile and verifying identity. Never replay an operation with "
+            f"uncertain execution status. {output_guidance} AWS IAM governs permitted operations. "
+            "TLS verification defaults to True for every request. verify=False is insecure and "
+            "not recommended; use it only with explicit operator approval covering the request "
+            "and operator_approved=True. This acknowledgement does not grant approval. Never "
+            "fall back automatically in the server."
+        ),
         transport_security=TransportSecuritySettings(
             enable_dns_rebinding_protection=True,
             allowed_hosts=allowed_hosts,
@@ -290,11 +310,10 @@ def create_mcp(service: Service, port: int = DEFAULT_PORT, allowed_hosts_raw: st
             operation=operation,
         )
 
-    @mcp.tool(
-        annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True)
-    )
-    async def aws_call(request: Query) -> CallToolResult:
-        """Execute an SDK operation under session_id. IAM is the authority. inline returns bounded pages; paginated returns one bounded SDK page; file streams sanitised JSONL pages to the shared export directory. Pass continuation_token with the same query to continue. max_results counts the SDK paginator's primary result collection; max_bytes bounds encoded page data. Native pagination parameters remain usable for operations without SDK paginators. verify defaults to True; verify=False is insecure and requires explicit operator approval and operator_approved=True for this request. Responses warn when verification is disabled; it never persists to subsequent requests."""
+    call_annotations = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True)
+    query_model = Query if file_export_enabled else InlineQuery
+
+    async def execute_call(request: Query | InlineQuery) -> CallToolResult:
         return await run(
             lambda: service.queries.call(request),
             session_id=request.session_id,
@@ -305,9 +324,21 @@ def create_mcp(service: Service, port: int = DEFAULT_PORT, allowed_hosts_raw: st
             operator_approved=request.operator_approved,
         )
 
-    @mcp.tool(
-        annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=True)
-    )
+    if file_export_enabled:
+
+        @mcp.tool(annotations=call_annotations)
+        async def aws_call(request: Query) -> CallToolResult:
+            """Execute an SDK operation under session_id. IAM is the authority. inline returns bounded pages; paginated returns one bounded SDK page; file streams sanitised JSONL pages to the shared export directory. Pass continuation_token with the same query to continue. max_results counts the SDK paginator's primary result collection; max_bytes bounds encoded page data. Native pagination parameters remain usable for operations without SDK paginators. verify defaults to True; verify=False is insecure and requires explicit operator approval and operator_approved=True for this request. Responses warn when verification is disabled; it never persists to subsequent requests."""
+            return await execute_call(request)
+
+    else:
+
+        @mcp.tool(annotations=call_annotations)
+        async def aws_call(request: InlineQuery) -> CallToolResult:
+            """Execute an SDK operation under session_id. IAM is the authority. inline returns bounded pages; paginated returns one bounded SDK page. Pass continuation_token with the same query to continue. max_results counts the SDK paginator's primary result collection; max_bytes bounds encoded page data. Native pagination parameters remain usable for operations without SDK paginators. verify defaults to True; verify=False is insecure and requires explicit operator approval and operator_approved=True for this request. Responses warn when verification is disabled; it never persists to subsequent requests."""
+            return await execute_call(request)
+
+    @mcp.tool(annotations=call_annotations)
     async def aws_batch_call(requests: list[dict]) -> CallToolResult:
         """Execute bounded independent queries across explicit sessions; preserve partial failures. Each item defaults to verify=True. verify=False is insecure and requires explicit operator approval and operator_approved=True on that item; warnings are returned per item."""
         if not requests or len(requests) > service.settings.batch_max_calls:
@@ -328,7 +359,7 @@ def create_mcp(service: Service, port: int = DEFAULT_PORT, allowed_hosts_raw: st
             nonlocal response_bytes
             async with semaphore:
                 result = await run(
-                    lambda: service.queries.call(Query.model_validate(request)),
+                    lambda: service.queries.call(query_model.model_validate(request)),
                     index=index,
                     session_id=request.get("session_id"),
                     service=request.get("service"),
@@ -339,10 +370,15 @@ def create_mcp(service: Service, port: int = DEFAULT_PORT, allowed_hosts_raw: st
                 )
                 encoded_bytes = len(service.redactor.encode(result.structuredContent))
                 if response_bytes + encoded_bytes > 16 * 1024 * 1024:
+                    batch_limit_message = (
+                        "Combined batch data exceeds 16 MiB. Use file output or smaller batches; this request has already executed."
+                        if file_export_enabled
+                        else "Combined batch data exceeds 16 MiB. Use smaller batches; this request has already executed."
+                    )
                     limited = {
                         "error": {
                             "code": "BATCH_RESPONSE_LIMIT",
-                            "message": "Combined batch data exceeds 16 MiB. Use file output or smaller batches; this request has already executed.",
+                            "message": batch_limit_message,
                         },
                         "query": result.structuredContent.get("query", {}),
                     }
@@ -400,7 +436,7 @@ def main():
         )
     except Exception:
         logger.error(
-            "AWS MCP startup failed; check dedicated AWS files, settings and export-directory ownership. No private configuration printed."
+            "AWS MCP startup failed; check dedicated AWS files, settings and export-directory ownership when file export is enabled. No private configuration printed."
         )
         raise SystemExit(1) from None
 

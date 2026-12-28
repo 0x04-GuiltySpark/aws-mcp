@@ -8,7 +8,14 @@ from botocore.stub import ANY, Stubber
 
 from server import parse_allowed_hosts, parse_port
 from src import sessions
-from src.configuration import EXPORT_DIR, Profiles, ServiceError, Settings, parse_export_dir
+from src.configuration import (
+    EXPORT_DIR,
+    Profiles,
+    ServiceError,
+    Settings,
+    parse_bool,
+    parse_export_dir,
+)
 from src.security import REDACTED, Redactor
 from src.sessions import Sessions, assumed_session
 from tests.conftest import SOURCE_KEY, SOURCE_SECRET
@@ -36,6 +43,17 @@ def test_parse_allowed_hosts_and_client_export_dir():
     for invalid in ("relative/path", "/exports/../secret"):
         with pytest.raises(ValueError, match="AWS_MCP_CLIENT_EXPORT_DIR"):
             parse_export_dir(invalid)
+
+
+def test_parse_bool_and_file_export_env(monkeypatch):
+    assert parse_bool("", env_var="AWS_MCP_ENABLE_FILE_EXPORT", default=True) is True
+    assert parse_bool("true", env_var="AWS_MCP_ENABLE_FILE_EXPORT", default=False) is True
+    assert parse_bool(" FALSE ", env_var="AWS_MCP_ENABLE_FILE_EXPORT", default=True) is False
+    for invalid in ("1", "0", "yes", "off"):
+        with pytest.raises(ValueError, match="AWS_MCP_ENABLE_FILE_EXPORT"):
+            parse_bool(invalid, env_var="AWS_MCP_ENABLE_FILE_EXPORT", default=True)
+    monkeypatch.setenv("AWS_MCP_ENABLE_FILE_EXPORT", "false")
+    assert Settings.from_env().enable_file_export is False
 
 
 def test_profile_discovery_and_source_rejection(profile_files):
