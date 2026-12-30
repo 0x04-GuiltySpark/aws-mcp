@@ -188,8 +188,10 @@ def test_key_file_rules(monkeypatch, tmp_path):
     path.write_text(VAULT_KEY.hex() + "\n")
     monkeypatch.setenv("TEST_KEY_FILE", str(path))
     assert read_key("TEST_KEY", Redactor()) == VAULT_KEY
-    with pytest.raises(SettingError, match="outside"):
-        read_key("TEST_KEY", Redactor(), outside=tmp_path)
+    for spelling in (str(path), f"/{path}"):
+        monkeypatch.setenv("TEST_KEY_FILE", spelling)
+        with pytest.raises(SettingError, match="outside"):
+            read_key("TEST_KEY", Redactor(), outside=tmp_path)
     monkeypatch.setenv("TEST_KEY", VAULT_KEY.hex())
     with pytest.raises(SettingError, match="not both"):
         read_key("TEST_KEY", Redactor())

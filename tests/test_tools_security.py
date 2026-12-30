@@ -4,6 +4,8 @@ import json
 import logging
 import threading
 
+import pytest
+from botocore.exceptions import ClientError
 from botocore.stub import Stubber
 
 from server import create_mcp
@@ -88,6 +90,37 @@ async def test_access_denied_returned_without_source_credentials(service, opened
     assert result.structuredContent["query"]["account"] == "111111111111"
     assert result.structuredContent["query"]["region"] == "eu-west-1"
     assert SOURCE_SECRET not in result.model_dump_json()
+
+
+@pytest.mark.parametrize(
+    "aws_code,status,headers,code,seconds",
+    [
+        ("SlowDown", 503, {"retry-after": "12"}, "RATE_LIMITED", 12),
+        ("RequestLimitExceeded", 503, {}, "RATE_LIMITED", None),
+        ("Unfamiliar", 429, {}, "RATE_LIMITED", None),
+        ("LimitExceededException", 400, {}, "AWS_ERROR", None),
+    ],
+)
+async def test_rate_limits_say_how_long_to_wait(service, aws_code, status, headers, code, seconds):
+    calls = []
+
+    def fail():
+        calls.append(1)
+        raise ClientError(
+            {
+                "Error": {"Code": aws_code, "Message": "From AWS."},
+                "ResponseMetadata": {"HTTPStatusCode": status, "HTTPHeaders": headers},
+            },
+            "ListObjectsV2",
+        )
+
+    error = (await service.invoke(fail)).structuredContent["error"]
+    assert error["code"] == code and error["aws_code"] == aws_code
+    assert error.get("retry_after_seconds") == seconds
+    assert error.get("aws_message", error["message"]) == "From AWS."
+    if code == "RATE_LIMITED":
+        assert (f"{seconds} seconds" if seconds else "a minute") in error["message"]
+    assert len(calls) == 1
 
 
 async def test_batch_partial_failures_and_attribution(service, opened):

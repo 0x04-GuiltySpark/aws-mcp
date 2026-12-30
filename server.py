@@ -26,6 +26,7 @@ from src.configuration import (
     ServiceError,
     Settings,
 )
+from src.errors import aws_failure
 from src.exports import Exports
 from src.http_boundary import SanitisedHTTP
 from src.keys import SettingError, read_key
@@ -94,7 +95,11 @@ class Service:
                 {
                     "error": {
                         "code": "SERVICE_BUSY",
-                        "message": "Concurrency limit reached; retry when current queries finish.",
+                        "message": (
+                            "This MCP server is already running its maximum number of queries "
+                            f"({self.settings.max_concurrency}), so this one was not sent to AWS. Retry when "
+                            "one finishes, or use aws_batch_call, which queues its own requests."
+                        ),
                         "execution_started": False,
                     }
                 },
@@ -116,14 +121,7 @@ class Service:
         except ServiceError as error:
             details = {"code": error.code, "message": str(error)} | error.details
         except ClientError as error:
-            response = error.response
-            details = {
-                "code": "AWS_ERROR",
-                "aws_code": response["Error"]["Code"],
-                "message": response["Error"]["Message"],
-                "request_id": response.get("ResponseMetadata", {}).get("RequestId"),
-                "http_status": response.get("ResponseMetadata", {}).get("HTTPStatusCode"),
-            }
+            details = aws_failure(error)
         except (ValidationError, ParamValidationError) as error:
             details = {"code": "INVALID_ARGUMENT", "message": str(error)}
         except BotoCoreError as error:
@@ -132,11 +130,11 @@ class Service:
                 "message": str(error),
                 "execution_status": "uncertain; do not automatically replay",
             }
-        except Exception:
+        except Exception as error:
             # Unexpected exceptions can contain SDK request objects or private config.
             details = {
                 "code": "INTERNAL_ERROR",
-                "message": "Request failed unexpectedly; no automatic operation replay was attempted.",
+                "message": f"The MCP server failed unexpectedly ({type(error).__name__}). The operation was not retried.",
             }
         finally:
             # Cancellation does not release capacity while a worker is still issuing AWS calls.
@@ -242,7 +240,8 @@ def create_mcp(service: Service, port: int = DEFAULT_PORT, allowed_hosts_raw: st
             "Select an explicit profile with aws_open_session and retain its verified identity. "
             "Every AWS query requires session_id. SESSION_NOT_FOUND/SESSION_EXPIRED requires "
             "reopening that profile and verifying identity. Never replay an operation with "
-            f"uncertain execution status. {output_guidance} AWS IAM governs permitted operations. "
+            "uncertain execution status. After RATE_LIMITED, wait retry_after_seconds, or at least "
+            f"a minute if absent, before any further call. {output_guidance} AWS IAM governs permitted operations. "
             "TLS verification defaults to True for every request. verify=False is insecure and "
             "not recommended; use it only with explicit operator approval covering the request "
             "and operator_approved=True. This acknowledgement does not grant approval. Never "

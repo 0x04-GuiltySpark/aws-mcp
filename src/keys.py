@@ -61,7 +61,8 @@ def read_secret(name: str, *, outside: Path | None = None) -> str:
     if value and raw_path:
         raise SettingError(f"Set either {name} or {name}_FILE, not both.")
     if raw_path:
-        path = Path(raw_path)
+        # pathlib keeps a leading '//', which would hide that the path is inside outside.
+        path = Path(re.sub(r"^/+", "/", raw_path))
         if outside is not None and path.is_relative_to(outside):
             raise SettingError(f"{name}_FILE must be stored outside {outside}.")
         try:

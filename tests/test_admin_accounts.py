@@ -159,6 +159,7 @@ def test_entries_from_newer_versions_survive_changes(admin_ui, checks):
     [
         (ClientError({"Error": {"Code": "AccessDenied"}}, "AssumeRole"), "trusts this IAM user"),
         (ClientError({"Error": {"Code": "SignatureDoesNotMatch"}}, "X"), "does not match"),
+        (ClientError({"Error": {"Code": "Throttling"}}, "X"), "limiting requests"),
         (ClientError({"Error": {"Code": "<b>", "Message": "private"}}, "X"), "unexpected error"),
         (EndpointConnectionError(endpoint_url="https://private"), "could not be reached"),
         (ServiceError("IDENTITY_MISMATCH", "Unexpected role."), "Unexpected role."),
