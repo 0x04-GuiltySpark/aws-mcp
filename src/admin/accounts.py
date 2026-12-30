@@ -23,6 +23,7 @@ from src.admin.ui import (
     now_iso,
 )
 from src.configuration import PROFILE_TYPE, SOURCE_TYPE, ServiceError, Settings, parse_payload
+from src.errors import aws_failure
 from src.security import Redactor
 
 DEFAULT_REGION = "us-east-1"
@@ -60,6 +61,9 @@ def explain(action):
     except ServiceError as error:
         raise CheckFailed(str(error)) from None
     except ClientError as error:
+        failure = aws_failure(error)
+        if failure["code"] == "RATE_LIMITED":
+            raise CheckFailed(failure["message"]) from None
         code = error.response.get("Error", {}).get("Code", "")
         raise CheckFailed(
             TEST_FAILURES.get(code)

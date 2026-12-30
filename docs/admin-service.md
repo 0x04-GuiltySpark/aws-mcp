@@ -34,6 +34,7 @@ The two services share no volume. When a client lists profiles or opens a sessio
 - Anyone who can read the services' environment, such as an administrator of the Docker host, has the vault key and shared secret.
 - Anyone with the shared secret who can reach the service can collect every account.
 - Someone who recorded earlier pulls could decrypt them if the shared secret leaks later. Use HTTPS between hosts to prevent this.
+- Someone who captured a pull request can send it again until the shared secret changes. This is an accepted risk: they cannot read the replies, but can watch their size for signs that accounts have changed, and can add load to the service. Block `/v1/vault` at your proxy if MCP services do not use it, and limit who can reach the port.
 - Replacing `vault.enc` with an older copy is not detected. Control who can write to `/data` and its backups.
 - The web interface itself does not provide HTTPS. Without a proxy that does, the password and new credentials cross the network unencrypted.
 - Deleting or replacing an account does not revoke it. Also deactivate the IAM key at the provider, and close open MCP sessions.

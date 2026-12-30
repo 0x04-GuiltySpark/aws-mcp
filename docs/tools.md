@@ -84,7 +84,8 @@ Listing profiles returns a `warnings` array, and opening an unknown profile incl
 | `EXPORT_ERROR` | Export directory write failed or path changed during writing |
 | `BATCH_LIMIT` | `aws_batch_call` received zero or more than `AWS_MCP_BATCH_MAX_CALLS` items |
 | `BATCH_RESPONSE_LIMIT` | Combined batch output exceeded `16 MiB` (item already executed) |
-| `SERVICE_BUSY` | `AWS_MCP_MAX_CONCURRENCY` limit reached (`execution_started: false`) |
-| `AWS_ERROR` | AWS returned a service error (`aws_code`, `http_status`, `request_id`) |
+| `SERVICE_BUSY` | This server's own `AWS_MCP_MAX_CONCURRENCY` limit was reached and nothing was sent to AWS (`execution_started: false`) |
+| `RATE_LIMITED` | AWS is limiting requests (`aws_code`, `aws_message`). Wait `retry_after_seconds`, or at least a minute if it is absent, before any further call |
+| `AWS_ERROR` | AWS returned another service error (`aws_code`, `http_status`, `request_id`) |
 | `AWS_SDK_ERROR` | Botocore transport/TLS/timeout error (`execution_status: "uncertain; do not automatically replay"`) |
 | `INTERNAL_ERROR` | Unexpected failure with private details withheld |
