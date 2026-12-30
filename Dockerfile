@@ -11,9 +11,9 @@ WORKDIR /app
 COPY pyproject.toml uv.lock ./
 RUN uv sync --locked --no-dev --no-install-project
 
-COPY LICENSE.md server.py ./
+COPY LICENSE.md admin_server.py healthcheck.py server.py ./
 COPY src ./src
-RUN chmod -R a+rX LICENSE.md server.py src
+RUN chmod -R a+rX LICENSE.md admin_server.py healthcheck.py server.py src
 
 FROM source AS test
 COPY tests ./tests
@@ -34,14 +34,16 @@ LABEL org.opencontainers.image.title="Streaming Tech AWS MCP" \
 
 WORKDIR /app
 COPY --from=source /app/.venv /app/.venv
-COPY --from=source /app/LICENSE.md /app/server.py ./
+COPY --from=source /app/LICENSE.md /app/admin_server.py /app/healthcheck.py /app/server.py ./
 COPY --from=source /app/src ./src
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    PORT=8000
+    AWS_MCP_PORT=8000
+# An empty named volume mounted here takes this ownership and mode.
+RUN install -d -o 1000 -g 1000 -m 0700 /data
 USER 1000:1000
-RUN /app/.venv/bin/python -c "import server"
-EXPOSE 8000
+RUN /app/.venv/bin/python -c "import admin_server, server"
+EXPOSE 8000 8001
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD ["/app/.venv/bin/python", "-c", "import os; from urllib.request import urlopen; urlopen(f'http://127.0.0.1:{os.environ.get(\"PORT\", \"8000\")}/health', timeout=3).close()"]
+    CMD ["/app/.venv/bin/python", "/app/healthcheck.py"]
 CMD ["/app/.venv/bin/python", "/app/server.py"]

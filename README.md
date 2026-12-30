@@ -1,13 +1,13 @@
 # Streaming Tech AWS MCP
 
-Connect an MCP client to one or more AWS accounts over stateless Streamable HTTP. Source credentials stay inside the container in read-only dedicated AWS files; clients open explicit named `AssumeRole` sessions verified with STS, run bounded Boto3 SDK queries across accounts and regions, and optionally stream large result sets to private JSONL files in a shared export directory.
+Connect an MCP client to one or more AWS accounts over stateless Streamable HTTP. Access keys are managed in a web interface and stored encrypted; clients open explicit named `AssumeRole` sessions verified with STS, run bounded Boto3 SDK queries across accounts and regions, and optionally stream large result sets to private JSONL files in a shared export directory.
 
 The service runs in Docker as a non-root user with a read-only root filesystem, enforces credential redaction across tool results, exports and logs, and requires no AWS credentials or AWS CLI inside the client container.
 
 ## Requirements
 
 - Docker Engine with Docker Compose.
-- Dedicated AWS `config` and `credentials` files defining a static-key IAM source user and one or more target IAM roles that trust it.
+- A static-key IAM source user and one or more target IAM roles that trust it.
 - An MCP client supporting Streamable HTTP.
 - Outbound HTTPS access to AWS STS and target AWS service endpoints, plus GHCR (or PyPI for source builds).
 
@@ -19,18 +19,18 @@ Streaming Tech AWS MCP exists for a different operational model: a containerised
 
 | Dimension | Streaming Tech AWS MCP | Official AWS MCP tooling (`awslabs/mcp` / AWS MCP Server) |
 | --- | --- | --- |
-| **Credential isolation** | **Pro:** Static source credentials are mounted read-only only inside the sidecar; the client environment has no `~/.aws`, env vars or IMDS access, and refreshed STS tokens are redacted from responses, exports and logs. | **Con (local stdio):** Local servers such as `aws-api-mcp-server` typically run inside the client environment using local `~/.aws` or ambient credentials. Managed SigV4/OAuth endpoints improve isolation but require a local AWS CLI/proxy or browser OAuth setup. |
+| **Credential isolation** | **Pro:** Source keys are stored encrypted by a separate admin service and held only in memory by the MCP service; the client environment has no `~/.aws`, env vars or IMDS access, and refreshed STS tokens are redacted from responses, exports and logs. | **Con (local stdio):** Local servers such as `aws-api-mcp-server` typically run inside the client environment using local `~/.aws` or ambient credentials. Managed SigV4/OAuth endpoints improve isolation but require a local AWS CLI/proxy or browser OAuth setup. |
 | **Multi-account safety** | **Pro:** Every account query requires an explicit `session_id` returned by `aws_open_session(profile)` and verified via `sts:GetCallerIdentity`. Default and source-only profiles are rejected, multiple accounts can stay open concurrently without colliding, and continuation tokens are bound to account, role, region and parameters. | **Con:** Local profile selection often relies on a single configured profile or CLI `--profile` flags where ambient defaults can leak across commands unless carefully wrapped. |
 | **Large datasets & context limits** | **Pro:** Bounded `inline`, `paginated` and optional `file` modes control response size; deployments with a shared export directory can stream results page-at-a-time to private `0600` JSONL files (up to 4 GiB) instead of returning large inventories inline. | **Con:** Responses are returned inline through MCP tool output, which can truncate or saturate context windows on large account inventories. |
 | **Deployment & client support** | **Pro:** Single hardened, multi-architecture (AMD64/ARM64) Streamable HTTP Docker container compatible with any Streamable HTTP MCP client, with stateless reconnects across restarts. | **Mixed:** Official open-source servers are split across many per-service stdio packages (`uvx`); the managed AWS MCP Server requires OAuth or a SigV4 proxy. |
-| **Authentication methods** | **Con:** Intentionally supports only direct static-key `AssumeRole` (`role_arn` + `source_profile`). No AWS SSO / IAM Identity Center, MFA prompts, `credential_process`, web identity or instance metadata. | **Pro:** Supports standard AWS CLI authentication including IAM Identity Center (`aws sso login`), OAuth, MFA and custom credential processes. |
+| **Authentication methods** | **Con:** Intentionally supports only direct static-key `AssumeRole`. No AWS SSO / IAM Identity Center, MFA prompts, `credential_process`, web identity or instance metadata. | **Pro:** Supports standard AWS CLI authentication including IAM Identity Center (`aws sso login`), OAuth, MFA and custom credential processes. |
 | **Tool surface & guidance** | **Con:** Exposes raw Boto3 SDK discovery (`aws_list_services`, `aws_list_operations`) and execution (`aws_call`, `aws_batch_call`) with no bundled AWS documentation search or curated Terraform/CDK/CFN wizards. | **Pro:** Includes AWS documentation search, curated service-specific tools (Cost Explorer, CloudFormation, EKS, Diagrams, etc.) and CLI command guidance. |
 
 Choose the official AWS MCP tooling when you want interactive local workstation workflows, AWS SSO/OAuth sign-in or bundled AWS documentation and service wizards. Choose Streaming Tech AWS MCP when you run containerised or multi-account MCP clients that need strict credential isolation, explicit account attribution and bounded SDK operations.
 
 ## Configure AWS authentication
 
-The container reads AWS configuration exclusively from `/config/.aws/config` and `/config/.aws/credentials` (mounted read-only). Environment variables (`AWS_ACCESS_KEY_ID`, `AWS_PROFILE`, `AWS_ENDPOINT_URL`), instance metadata, web identity tokens and external credential processes are disabled.
+Accounts come only from the admin service. Environment variables (`AWS_ACCESS_KEY_ID`, `AWS_PROFILE`, `AWS_ENDPOINT_URL`), instance metadata, web identity tokens and external credential processes are disabled.
 
 ### 1. Create a dedicated source IAM user and target roles
 
@@ -72,60 +72,39 @@ The container reads AWS configuration exclusively from `/config/.aws/config` and
 
 IAM is the access-control boundary: `aws_call` can invoke any Boto3 operation permitted by the assumed role. Keep role policies read-only unless your workflow explicitly authorises AWS mutations.
 
-### 2. Create the dedicated AWS directory
+### 2. Add the key and roles
 
-Create a private host directory (for example `/etc/aws-mcp/.aws` or `~/.config/aws-mcp/.aws`) owned by UID/GID `1000` with `chmod 700` on the directory and `chmod 600` on both files.
+Accounts are managed in a separate admin service that runs from the same image. It stores them in one encrypted file and serves a web interface for adding, testing and replacing them. The MCP service collects accounts from it over an encrypted connection and keeps them only in memory. See the [admin service guide](docs/admin-service.md) for the security model, key backup, rotation and remote deployment.
 
-`config`:
-
-```ini
-[profile production-ro]
-role_arn = arn:aws:iam::111111111111:role/ReadOnlyAudit
-source_profile = source
-region = eu-west-1
-
-[profile staging-ro]
-role_arn = arn:aws:iam::222222222222:role/StagingReadOnly
-source_profile = source
-region = eu-west-1
-duration_seconds = 3600
-role_session_name = aws-mcp-staging
-```
-
-`credentials`:
-
-```ini
-[source]
-aws_access_key_id = AKIAEXAMPLEKEYID0000
-aws_secret_access_key = your-source-secret-access-key
-```
-
-Profile eligibility rules:
-
-- Only `[profile <name>]` sections with `role_arn`, `source_profile`, and `region` (plus optional `duration_seconds` and `role_session_name`) are exposed by `aws_list_profiles`.
-- `[default]`, `[profile default]`, INI `[DEFAULT]` inheritance, source-only profiles, temporary `ASIA...` source keys, `mfa_serial`, `external_id`, `credential_source`, `credential_process`, `web_identity_token_file`, and chained role assumptions are rejected or ignored.
-- Profile files are re-read when listing profiles or opening new sessions; existing sessions keep a validated snapshot of their original role configuration.
+- An **access key** is the long-term `AKIA...` key of the source user. Temporary `ASIA...` keys are rejected.
+- A **profile** names one role, its access key and a default region, with an optional session length and session name. MCP clients choose accounts by profile name; there is no default profile.
+- MFA, external IDs, credential processes, web identity and chained roles are not supported.
+- Changes apply the next time a client lists profiles or opens a session. Sessions already open keep the settings they started with.
 
 ## Configure Docker
 
 Use the image `ghcr.io/streaming-tech/aws-mcp:latest`, published from [Streaming-Tech/aws-mcp](https://github.com/Streaming-Tech/aws-mcp).
 
-Create a writable export directory owned by UID/GID `1000` (`mkdir -m 700 -p /path/to/exports`) unless you disable file exports with `AWS_MCP_ENABLE_FILE_EXPORT=false`, and create a `.env` file next to your Compose file:
+Create a writable export directory owned by UID/GID `1000` (`mkdir -m 700 -p /path/to/exports`) unless you disable file exports with `AWS_MCP_ENABLE_FILE_EXPORT=false`. Generate two different keys by running `openssl rand -hex 32` twice, choose a password of at least 12 characters for the web interface, and create a `.env` file next to your Compose file:
 
 ```dotenv
-AWS_MCP_CONFIG_DIR=/path/to/private/.aws
+AWS_MCP_VAULT_KEY=<first 64-digit key>
+AWS_MCP_SHARED_SECRET=<second 64-digit key>
+AWS_MCP_ADMIN_PASSWORD='<web interface password>'
 AWS_MCP_EXPORT_DIR=/path/to/exports
 AWS_MCP_CLIENT_EXPORT_DIR=/tmp/aws-mcp
-PORT=8000
+AWS_MCP_PORT=8000
 ```
+
+Keep a copy of the vault key somewhere other than the vault backup, such as a password manager. Accounts cannot be recovered without it.
 
 Set `AWS_MCP_CLIENT_EXPORT_DIR` to the path where your MCP client sees the mounted export directory (for example `/tmp/aws-mcp` if both containers mount it there, or `/path/to/exports` when the client runs directly on the host).
 
-Keep `.env` and `AWS_MCP_CONFIG_DIR` private and outside source control (`chmod 600 .env`).
+Keep `.env` private and outside source control (`chmod 600 .env`).
 
 ### Run on a Docker host
 
-Use [docker-compose.yml](docker-compose.yml) when your MCP client runs on the host. It publishes the port on loopback so your host client can connect to **`http://127.0.0.1:8000/mcp`**.
+Use [docker-compose.yml](docker-compose.yml) when your MCP client runs on the host. It publishes the port on loopback so your host client can connect to **`http://127.0.0.1:8000/mcp`**. The web interface is at **`http://127.0.0.1:8001`**.
 
 ```bash
 docker compose up -d
@@ -133,7 +112,7 @@ docker compose up -d
 
 ### Run as a sidecar
 
-Use [docker-compose.sidecar.yml](docker-compose.sidecar.yml) when your MCP client runs in a Docker stack. Attach the client to the template's private `mcp` network and connect to **`http://aws-mcp:8000/mcp`**. Mounting the export directory into the client container is optional and only required if the client uses `output="file"`; clients without shared filesystem access can use `inline` or `paginated` output. For remote or gateway deployments where no client shares an export directory, set `AWS_MCP_ENABLE_FILE_EXPORT=false` and omit the `/tmp/aws-mcp` volume mount so file output is neither advertised nor accepted. The template sets `hostname: aws-mcp` so DNS rebinding protection accepts the service DNS name.
+Use [docker-compose.sidecar.yml](docker-compose.sidecar.yml) when your MCP client runs in a Docker stack. Attach the client to the template's private `mcp` network and connect to **`http://aws-mcp:8000/mcp`**. Mounting the export directory into the client container is optional and only required if the client uses `output="file"`; clients without shared filesystem access can use `inline` or `paginated` output. For remote or gateway deployments where no client shares an export directory, set `AWS_MCP_ENABLE_FILE_EXPORT=false` and omit the `/tmp/aws-mcp` volume mount so file output is neither advertised nor accepted. The web interface is on the separate `admin-ui` network for your reverse proxy; add its public host name to `AWS_MCP_ADMIN_ALLOWED_HOSTS`. The template sets `hostname: aws-mcp` so DNS rebinding protection accepts the service DNS name.
 
 ```bash
 docker compose -f docker-compose.sidecar.yml up -d
@@ -141,19 +120,20 @@ docker compose -f docker-compose.sidecar.yml up -d
 
 If your Compose stack uses a different service DNS name without matching `hostname`, add that name to `AWS_MCP_ALLOWED_HOSTS` (for example `AWS_MCP_ALLOWED_HOSTS=aws:8000`).
 
-The endpoint trusts connected clients. Keep access on loopback or a private agent network; use an authenticated TLS gateway for access from another host.
+The MCP endpoint trusts connected clients. Keep access on loopback or a private agent network; use an authenticated TLS gateway for access from another host.
 
 ## Configuration
 
-Configuration is read at startup (except profile definitions in `/config/.aws`, which reload when listing profiles or opening sessions). Recreate the container after changing environment variables.
+These settings configure the MCP service; the [admin service guide](docs/admin-service.md#settings) lists the others. Settings are read at startup, so recreate the container after changing them. Accounts are collected whenever a client lists profiles or opens a session.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `PORT` | `8000` | HTTP listening port (`1`–`65535`); Compose templates use it for host mapping and health |
+| `AWS_MCP_ADMIN_URL` | Required | URL of the admin service, for example `http://aws-mcp-admin:8001` |
+| `AWS_MCP_SHARED_SECRET` | Required | 64 hex digits, matching the admin service. `AWS_MCP_SHARED_SECRET_FILE` reads it from a file instead |
+| `AWS_MCP_PORT` | `8000` | HTTP listening port (`1`–`65535`); Compose templates use it for host mapping and health |
 | `AWS_MCP_ALLOWED_HOSTS` | Unset | Optional comma-separated extra `host` or `host:port` values allowed by DNS rebinding protection |
 | `AWS_MCP_ENABLE_FILE_EXPORT` | `true` | Set `false` to disable `output="file"` completely (omits file export from tool schemas, descriptions, instructions and error guidance, and removes the export directory mount requirement) |
-| `AWS_MCP_CONTAINER_EXPORT_DIR` | `/tmp/aws-mcp` | Container-internal directory where private JSONL exports are written |
-| `AWS_MCP_CLIENT_EXPORT_DIR` | `AWS_MCP_CONTAINER_EXPORT_DIR` | Absolute path prefix reported to clients in `file.path` metadata for JSONL exports |
+| `AWS_MCP_CLIENT_EXPORT_DIR` | `/tmp/aws-mcp` | Where clients see the export directory; reported in `file.path`. The container always writes to `/tmp/aws-mcp` |
 | `AWS_MCP_MAX_SESSIONS` | `10` | Maximum simultaneous active `AssumeRole` sessions (`1`–`100`) |
 | `AWS_MCP_SESSION_IDLE_TIMEOUT` | `3600` | Idle session expiry in seconds (`1`–`604800`) |
 | `AWS_MCP_QUERY_MAX_RESULTS` | `500` | Default primary result limit per query (`1`–`10000000`) |
@@ -182,12 +162,13 @@ Add the appropriate `/mcp` URL to your client's Streamable HTTP configuration. F
 
 Client configuration formats vary; use `http://aws-mcp:8000/mcp` when the client runs on the sidecar Docker network.
 
-1. Check container status with `docker compose ps` and request `curl --fail http://127.0.0.1:8000/health`. HTTP 200 reports `{"status": "ok"}`.
-2. Connect through your MCP client and call `aws_list_profiles` to confirm your configured role profiles are discovered.
-3. Call `aws_open_session(profile)` and verify the returned `account`, `arn` and `region`.
-4. Run a small read-only query such as `aws_list_regions(session_id)` or `aws_call` with `service: "sts"`, `operation: "GetCallerIdentity"`.
+1. Open the web interface, sign in and add your first access key and profile. **Test and save** checks that the service can assume its role before storing it.
+2. Check container status with `docker compose ps` and request `curl --fail http://127.0.0.1:8000/health`. HTTP 200 reports `{"status": "ok"}`.
+3. Connect through your MCP client and call `aws_list_profiles` to confirm your configured role profiles are discovered.
+4. Call `aws_open_session(profile)` and verify the returned `account`, `arn` and `region`.
+5. Run a small read-only query such as `aws_list_regions(session_id)` or `aws_call` with `service: "sts"`, `operation: "GetCallerIdentity"`.
 
-For a sidecar deployment, check `/health` from the shared client network; the example also provides a Docker health check. Inspect startup errors with `docker compose logs --tail 50 aws-mcp`.
+For a sidecar deployment, check `/health` from the shared client network; the example also provides a Docker health check. Inspect startup errors with `docker compose logs --tail 50 aws-mcp` or the same command for `aws-mcp-admin`.
 
 ## Tools and troubleshooting
 
@@ -195,8 +176,12 @@ Connected MCP clients receive server instructions and ten tools covering profile
 
 | Symptom | Check |
 | --- | --- |
-| Startup fails | Verify `/config/.aws/config` and `/config/.aws/credentials` are readable and (when `AWS_MCP_ENABLE_FILE_EXPORT=true`) `/tmp/aws-mcp` is writable by UID/GID `1000` |
-| `aws_list_profiles` is empty | Confirm sections use `[profile <name>]`, reference a non-default `source_profile` with `AKIA...` keys, and omit unsupported keys |
+| Startup fails | Read the logged setting error and (when `AWS_MCP_ENABLE_FILE_EXPORT=true`) confirm `/tmp/aws-mcp` is writable by UID/GID `1000` |
+| `CONFIGURATION_ERROR` | The admin service rejected the MCP service. Set the same `AWS_MCP_SHARED_SECRET` on both, and check that `AWS_MCP_ADMIN_URL` is the address of the admin service |
+| `VAULT_UNAVAILABLE` warning | The admin service cannot be reached. Accounts already received keep working until the MCP service restarts |
+| `VAULT_EMPTY` warning | Add a profile in the web interface |
+| Sign-in returns to the login page | The browser refused a secure cookie over plain HTTP. Use HTTPS or set `AWS_MCP_ADMIN_INSECURE_HTTP_COOKIES=true` |
+| Web interface returns `421` | Add the host name in the browser's address bar to `AWS_MCP_ADMIN_ALLOWED_HOSTS` |
 | `SESSION_NOT_FOUND` / `SESSION_EXPIRED` | Reopen the explicitly selected profile with `aws_open_session` and verify identity; do not automatically replay uncertain writes |
 | STS read timeout on `aws_open_session` | Check outbound HTTPS connectivity and whether a host VPN is intercepting or dropping traffic to `sts.<region>.amazonaws.com` |
 | `421 Misdirected Request` / Host error | Match container `hostname` to the Compose service name or set `AWS_MCP_ALLOWED_HOSTS` |
@@ -212,7 +197,7 @@ docker build --target test -t aws-mcp:test .
 docker build --target runtime -t ghcr.io/streaming-tech/aws-mcp:latest .
 ```
 
-The test target runs Ruff formatting, Ruff linting and pytest (including mocked Boto3/STS sessions, TLS verification isolation, export security, HTTP boundary SSE streaming and real local HTTP restart recovery) as the non-root runtime user. The runtime target verifies the application imports cleanly as that user.
+The test target runs Ruff formatting, Ruff linting and pytest (including mocked Boto3/STS sessions, TLS verification isolation, export security, HTTP boundary SSE streaming and real local HTTP restart recovery) as the non-root runtime user. The runtime target verifies both services import cleanly as that user.
 
 For local Python iteration with `uv`:
 

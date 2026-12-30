@@ -45,11 +45,16 @@ class Redactor:
         frozen = credentials.get_frozen_credentials()
         self.register(frozen.access_key, frozen.secret_key, frozen.token)
 
-    def text(self, value: str) -> str:
+    def known(self, value: str) -> str:
+        """Replace registered values only, leaving markup and ordinary text unchanged."""
         with self._lock:
             values = sorted(self._values, key=len, reverse=True)
         for secret in values:
             value = value.replace(secret, REDACTED)
+        return value
+
+    def text(self, value: str) -> str:
+        value = self.known(value)
         # Protect recognisable authentication assignments in exception/log strings too.
         names = "|".join(sorted(CREDENTIAL_FIELDS, key=len, reverse=True))
         return re.sub(

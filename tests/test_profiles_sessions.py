@@ -10,15 +10,17 @@ from server import parse_allowed_hosts, parse_port
 from src import sessions
 from src.configuration import (
     EXPORT_DIR,
+    InvalidEntry,
     Profiles,
     ServiceError,
     Settings,
     parse_bool,
-    parse_export_dir,
+    parse_client_export_dir,
+    parse_payload,
 )
 from src.security import REDACTED, Redactor
 from src.sessions import Sessions, assumed_session
-from tests.conftest import SOURCE_KEY, SOURCE_SECRET
+from tests.conftest import SOURCE_KEY, SOURCE_SECRET, account_payload
 
 
 @pytest.mark.parametrize(
@@ -30,7 +32,7 @@ def test_parse_port_accepts_valid_ports(raw, expected):
 
 @pytest.mark.parametrize("raw", ["", "0", "65536", "-1", "abc", "8000.0"])
 def test_parse_port_rejects_invalid_ports(raw):
-    with pytest.raises(ValueError, match="PORT"):
+    with pytest.raises(ValueError, match="AWS_MCP_PORT"):
         parse_port(raw)
 
 
@@ -38,11 +40,11 @@ def test_parse_allowed_hosts_and_client_export_dir():
     hosts, origins = parse_allowed_hosts(8000, "aws, custom-host:9000, ")
     assert "aws:8000" in hosts and "custom-host:9000" in hosts
     assert "http://aws:8000" in origins and "http://custom-host:9000" in origins
-    assert parse_export_dir("") == EXPORT_DIR
-    assert parse_export_dir("/exports/aws-mcp") == Path("/exports/aws-mcp")
+    assert parse_client_export_dir("") == EXPORT_DIR
+    assert parse_client_export_dir("/exports/aws-mcp") == Path("/exports/aws-mcp")
     for invalid in ("relative/path", "/exports/../secret"):
         with pytest.raises(ValueError, match="AWS_MCP_CLIENT_EXPORT_DIR"):
-            parse_export_dir(invalid)
+            parse_client_export_dir(invalid)
 
 
 def test_parse_bool_and_file_export_env(monkeypatch):
@@ -56,8 +58,8 @@ def test_parse_bool_and_file_export_env(monkeypatch):
     assert Settings.from_env().enable_file_export is False
 
 
-def test_profile_discovery_and_source_rejection(profile_files):
-    profiles = Profiles(Redactor(), profile_files)
+def test_profile_discovery_and_source_rejection(accounts):
+    profiles = Profiles(Redactor(), accounts.client())
     assert set(profiles.read()) == {"first", "second"}
     for name in ("", "default", "source", "unknown"):
         with pytest.raises(ServiceError, match="eligible named profile"):
@@ -65,43 +67,64 @@ def test_profile_discovery_and_source_rejection(profile_files):
 
 
 @pytest.mark.parametrize(
-    "setting",
+    "section,name,change",
     [
-        "mfa_serial=x",
-        "external_id=x",
-        "credential_source=Environment",
-        "credential_process=echo nope",
-        "web_identity_token_file=/tmp/nope",
-        "source_profile=first",
+        ("profiles", "first", {"mfa_serial": "private-value"}),
+        ("profiles", "first", {"source": "missing"}),
+        ("profiles", "first", {"source": ["private-value"]}),
+        ("profiles", "first", {"role_arn": "private-value"}),
+        ("profiles", "first", {"region": "private-value"}),
+        ("profiles", "first", {"duration_seconds": 899}),
+        ("profiles", "first", {"duration_seconds": "3600"}),
+        ("profiles", "first", {"role_session_name": "private value"}),
+        ("sources", "source", {"aws_access_key_id": "ASIA" + "S" * 16}),
+        ("sources", "source", {"aws_secret_access_key": "private value"}),
+        ("sources", "source", {"aws_session_token": "private-value"}),
     ],
 )
-def test_unsupported_providers_are_ineligible(profile_files, setting):
-    path = profile_files / "config"
-    text = path.read_text()
-    if setting.startswith("source_profile="):
-        text = text.replace("source_profile=source", setting, 1)
-    else:
-        text = text.replace("[profile second]", setting + "\n[profile second]")
-    path.write_text(text)
-    assert "first" not in Profiles(Redactor(), profile_files).read()
+def test_malformed_entries_are_rejected_without_their_values(section, name, change):
+    payload = account_payload()
+    payload[section][name] |= change
+    with pytest.raises(InvalidEntry) as error:
+        parse_payload(payload, Redactor())
+    assert name in str(error.value)
+    assert "private" not in str(error.value) and "ASIAS" not in str(error.value)
 
 
-def test_files_required_no_ambient_fallback(profile_files, monkeypatch):
-    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "ambient-key")
-    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "ambient-secret")
-    (profile_files / "credentials").unlink()
-    with pytest.raises(ServiceError) as error:
-        Profiles(Redactor(), profile_files).select("first")
-    assert error.value.code == "CONFIGURATION_ERROR"
+def test_unknown_types_do_not_hide_supported_profiles():
+    payload = account_payload()
+    payload["sources"]["later"] = {"type": "future", "anything": 1}
+    payload["profiles"]["later"] = {"type": "future"}
+    payload["profiles"]["second"]["source"] = "later"
+    assert set(parse_payload(payload, Redactor())) == {"first"}
 
 
-def test_config_reload_and_source_value_redaction(profile_files):
+def test_changes_are_pulled_and_unused_source_values_are_redacted(accounts):
     redactor = Redactor()
-    profiles = Profiles(redactor, profile_files)
-    profiles.read()
-    assert redactor.text(SOURCE_KEY + " " + SOURCE_SECRET) == REDACTED + " " + REDACTED
-    (profile_files / "config").write_text("")
-    assert profiles.read() == {}
+    profiles = Profiles(redactor, accounts.client())
+    accounts.payload["profiles"].pop("second")
+    accounts.payload["sources"]["unused"] = {
+        "type": "iam_static_key",
+        "aws_access_key_id": "AKIA" + "U" * 16,
+        "aws_secret_access_key": "unused-" + "u" * 30,
+    }
+    assert set(profiles.read()) == {"first"}
+    text = " ".join((SOURCE_KEY, SOURCE_SECRET, "AKIA" + "U" * 16, "unused-" + "u" * 30))
+    assert redactor.text(text) == " ".join([REDACTED] * 4)
+    accounts.payload["profiles"].clear()
+    available, warnings = profiles.load()
+    assert available == {} and warnings[0]["code"] == "VAULT_EMPTY"
+
+
+def test_source_and_profile_may_share_a_name():
+    payload = account_payload()
+    payload["sources"]["first"] = payload["sources"].pop("source")
+    for entry in payload["profiles"].values():
+        entry["source"] = "first"
+    profile = parse_payload(payload, Redactor())["first"]
+    # A name collision would leave the SDK without a role to assume, and so no credentials.
+    credentials = assumed_session(profile, Settings()).get_credentials()
+    assert credentials is not None and credentials.method == "assume-role"
 
 
 def test_session_selection_expiry_and_closure(service, opened):
@@ -141,15 +164,12 @@ def test_session_limit_and_active_close(service, opened):
     assert error.value.code == "SESSION_BUSY"
 
 
-def test_builtin_assume_role_refresh_and_isolation(profile_files, monkeypatch):
+def test_builtin_assume_role_refresh_and_isolation(accounts, monkeypatch):
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "ambient-access-key")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "ambient-secret-key")
     monkeypatch.setenv("AWS_PROFILE", "ambient-profile")
     monkeypatch.setenv("AWS_ENDPOINT_URL", "http://must-not-be-used.invalid")
-    path = profile_files / "config"
-    path.write_text(
-        path.read_text().replace("region=eu-west-1", "duration_seconds=1800\nregion=eu-west-1", 1)
-    )
+    accounts.payload["profiles"]["first"]["duration_seconds"] = 1800
     original = botocore.session.Session.create_client
     calls = []
     issued = []
@@ -204,7 +224,7 @@ def test_builtin_assume_role_refresh_and_isolation(profile_files, monkeypatch):
     monkeypatch.setattr(botocore.session.Session, "create_client", client_factory)
     monkeypatch.setattr(sessions, "assumed_session", assumed_session)
     redactor = Redactor()
-    manager = Sessions(Settings(), Profiles(redactor, profile_files), redactor)
+    manager = Sessions(Settings(), Profiles(redactor, accounts.client()), redactor)
     first = manager.open("first")
     with manager.use(first["session_id"]) as active:
         provider = active.sdk._session.get_component("credential_provider").get_provider(

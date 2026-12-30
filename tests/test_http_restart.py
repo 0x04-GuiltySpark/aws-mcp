@@ -57,7 +57,7 @@ def stop(process):
         process.wait(timeout=SHUTDOWN_TIMEOUT)
 
 
-async def test_same_mcp_client_reconnects_after_actual_service_restart(profile_files, tmp_path):
+async def test_same_mcp_client_reconnects_after_actual_service_restart(admin, tmp_path):
     exports = tmp_path / "exports"
     exports.mkdir(mode=0o700)
     port = _free_port()
@@ -71,12 +71,11 @@ async def test_same_mcp_client_reconnects_after_actual_service_restart(profile_f
                 [
                     sys.executable,
                     "tests/http_service.py",
-                    str(profile_files),
                     str(exports),
                     str(port),
                 ],
                 cwd=project,
-                env=os.environ | {"PYTHONPATH": str(project)},
+                env=os.environ | admin.environment | {"PYTHONPATH": str(project)},
                 stdout=logs,
                 stderr=logs,
             )
@@ -144,7 +143,7 @@ async def test_same_mcp_client_reconnects_after_actual_service_restart(profile_f
     assert SOURCE_SECRET not in log_path.read_text()
 
 
-async def test_streamable_http_get_sse_and_notifications_do_not_hang(profile_files, tmp_path):
+async def test_streamable_http_get_sse_and_notifications_do_not_hang(admin, tmp_path):
     exports = tmp_path / "exports"
     exports.mkdir(mode=0o700)
     port = _free_port()
@@ -153,12 +152,11 @@ async def test_streamable_http_get_sse_and_notifications_do_not_hang(profile_fil
         [
             sys.executable,
             "tests/http_service.py",
-            str(profile_files),
             str(exports),
             str(port),
         ],
         cwd=project,
-        env=os.environ | {"PYTHONPATH": str(project)},
+        env=os.environ | admin.environment | {"PYTHONPATH": str(project)},
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )

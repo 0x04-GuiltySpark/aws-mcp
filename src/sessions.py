@@ -52,6 +52,12 @@ def assumed_session(profile: Profile, settings: Settings):
     return boto3.Session(botocore_session=core)
 
 
+def credential_session(profile: Profile, settings: Settings):
+    if profile.auth_type == "assume_role":
+        return assumed_session(profile, settings)
+    raise ServiceError("INVALID_PROFILE", "This profile's sign-in type is not supported.")
+
+
 @dataclass
 class AccountSession:
     session_id: str
@@ -109,7 +115,7 @@ class Sessions:
                 )
             self._opening += 1
         try:
-            sdk = assumed_session(profile, self.settings)
+            sdk = credential_session(profile, self.settings)
             self.redactor.credentials(sdk.get_credentials())
             with closing(
                 sdk.client(
@@ -209,3 +215,15 @@ class Sessions:
             session.dispose()
             del self._sessions[session_id]
         return {"session_id": session_id, "status": "closed"}
+
+
+def source_identity(source: dict, region: str, settings: Settings) -> str:
+    """Return the ARN that owns a source access key. This call needs no IAM permissions."""
+    core = botocore.session.Session()
+    core.set_config_variable("config_file", "/dev/null")
+    core.set_config_variable("credentials_file", "/dev/null")
+    core.set_credentials(source["aws_access_key_id"], source["aws_secret_access_key"])
+    with closing(
+        core.create_client("sts", region_name=region, config=client_config(settings))
+    ) as client:
+        return client.get_caller_identity()["Arn"]
