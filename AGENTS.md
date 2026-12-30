@@ -1,6 +1,6 @@
 # Streaming Tech AWS MCP development
 
-This Python service exposes explicitly selected AWS `AssumeRole` sessions over stateless Streamable HTTP. `server.py` starts the FastMCP ASGI service; `src/configuration.py` loads settings and eligible profiles from `/config/.aws`; `src/sessions.py` manages isolated in-memory STS sessions; `src/queries.py` runs bounded Botocore calls and pagination; `src/exports.py` writes symlink-safe private JSONL exports; `src/http_boundary.py` provides the shared `SanitisedHTTP` ASGI middleware; and `src/security.py` owns credential redaction and sanitised logging. See [README.md](README.md) for setup and [docs/tools.md](docs/tools.md) for tool contracts.
+This Python service exposes explicitly selected AWS `AssumeRole` sessions over stateless Streamable HTTP. `server.py` starts the FastMCP ASGI service; `admin_server.py` starts the separate admin service; `src/configuration.py` loads settings and validates accounts; `src/vault.py` owns the encrypted vault; `src/transfer.py` defines the authenticated pull between the services; `src/admin/` contains the pull endpoint and web interface; `src/sessions.py` manages isolated in-memory STS sessions; `src/queries.py` runs bounded Botocore calls and pagination; `src/exports.py` writes symlink-safe private JSONL exports; `src/http_boundary.py` provides the shared `SanitisedHTTP` ASGI middleware; and `src/security.py` owns credential redaction and sanitised logging. See [README.md](README.md) for setup and [docs/tools.md](docs/tools.md) for tool contracts.
 
 Use Docker from the repository root:
 
@@ -21,4 +21,4 @@ Document service capabilities, configuration, tool contracts, permissions, techn
 
 Do not assume that MCP clients have shell access, local filesystem access, persistent memory or an interactive human operator. Document any optional capabilities that require these features separately.
 
-Keep tests and examples free of real AWS account IDs or credentials. Preserve dedicated-file credential isolation, no ambient providers, no SDK wire logging, explicit session verification, TLS `verify=true` defaults with isolated client caches, streaming SSE pass-through in `SanitisedHTTP`, no-retry SDK semantics and symlink-safe export writes.
+Keep tests and examples free of real AWS account IDs or credentials. Preserve encrypted credential storage, memory-only credentials in the MCP service, one vault writer, no ambient providers, no SDK wire logging, explicit session verification, TLS `verify=true` defaults with isolated client caches, streaming SSE pass-through in `SanitisedHTTP`, no-retry SDK semantics and symlink-safe export writes.

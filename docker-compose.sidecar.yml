@@ -1,4 +1,4 @@
-# No host port is published. Attach your MCP client to the mcp network.
+# No host port is published. Attach your MCP client to the mcp network and your reverse proxy to admin-ui.
 # Configure .env, then run: docker compose -f docker-compose.sidecar.yml up -d
 services:
   aws-mcp:
@@ -7,9 +7,11 @@ services:
     hostname: aws-mcp
     restart: unless-stopped
     user: '1000:1000'
-    env_file: .env
     environment:
-      PORT: ${PORT:-8000}
+      AWS_MCP_PORT: ${AWS_MCP_PORT:-8000}
+      AWS_MCP_ADMIN_URL: ${AWS_MCP_ADMIN_URL:-http://aws-mcp-admin:${AWS_ADMIN_UI_PORT:-8001}}
+      AWS_MCP_SHARED_SECRET: ${AWS_MCP_SHARED_SECRET:?Set AWS_MCP_SHARED_SECRET in .env}
+      AWS_MCP_ENABLE_FILE_EXPORT: ${AWS_MCP_ENABLE_FILE_EXPORT:-true}
       AWS_MCP_CLIENT_EXPORT_DIR: ${AWS_MCP_CLIENT_EXPORT_DIR:-/tmp/aws-mcp}
       AWS_MCP_ALLOWED_HOSTS: ${AWS_MCP_ALLOWED_HOSTS:-}
       AWS_MCP_MAX_SESSIONS: ${AWS_MCP_MAX_SESSIONS:-10}
@@ -24,7 +26,6 @@ services:
       AWS_MCP_EXPORT_TOTAL_MAX_BYTES: ${AWS_MCP_EXPORT_TOTAL_MAX_BYTES:-4294967296}
       AWS_MCP_EXPORT_MAX_FILES: ${AWS_MCP_EXPORT_MAX_FILES:-64}
     volumes:
-      - ${AWS_MCP_CONFIG_DIR:?Set AWS_MCP_CONFIG_DIR in .env}:/config/.aws:ro
       - ${AWS_MCP_EXPORT_DIR:?Set AWS_MCP_EXPORT_DIR in .env}:/tmp/aws-mcp
     networks:
       - mcp
@@ -40,11 +41,40 @@ services:
         - CMD
         - /app/.venv/bin/python
         - -c
-        - "import os; from urllib.request import urlopen; urlopen(f'http://127.0.0.1:{os.environ.get(\"PORT\", \"8000\")}/health', timeout=3).close()"
+        - "import os; from urllib.request import urlopen; urlopen(f'http://127.0.0.1:{os.environ.get(\"AWS_MCP_PORT\", \"8000\")}/health', timeout=3).close()"
       interval: 30s
       timeout: 5s
       start_period: 10s
       retries: 3
+
+  # Web interface, account API and the encrypted account vault. Run only one replica.
+  aws-mcp-admin:
+    image: ghcr.io/streaming-tech/aws-mcp:latest
+    command: ['/app/.venv/bin/python', '/app/admin_server.py']
+    hostname: aws-mcp-admin
+    restart: unless-stopped
+    user: '1000:1000'
+    environment:
+      AWS_ADMIN_UI_PORT: ${AWS_ADMIN_UI_PORT:-8001}
+      AWS_MCP_SHARED_SECRET: ${AWS_MCP_SHARED_SECRET:?Set AWS_MCP_SHARED_SECRET in .env}
+      AWS_MCP_VAULT_KEY: ${AWS_MCP_VAULT_KEY:?Set AWS_MCP_VAULT_KEY in .env}
+      AWS_MCP_ADMIN_USERNAME: ${AWS_MCP_ADMIN_USERNAME:-admin}
+      AWS_MCP_ADMIN_PASSWORD: ${AWS_MCP_ADMIN_PASSWORD:?Set AWS_MCP_ADMIN_PASSWORD in .env}
+      AWS_MCP_ADMIN_ALLOWED_HOSTS: ${AWS_MCP_ADMIN_ALLOWED_HOSTS:-}
+      AWS_MCP_ADMIN_SESSION_TTL: ${AWS_MCP_ADMIN_SESSION_TTL:-1800}
+      AWS_MCP_ADMIN_INSECURE_HTTP_COOKIES: ${AWS_MCP_ADMIN_INSECURE_HTTP_COOKIES:-false}
+    volumes:
+      - aws-mcp-vault:/data
+    networks:
+      - mcp
+      - admin-ui
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
 
   # Add your actual client service, retaining any other networks it needs:
   # mcp-client:
@@ -60,3 +90,8 @@ services:
 
 networks:
   mcp:
+  # Attach your reverse proxy here to reach the web interface at http://aws-mcp-admin:8001.
+  admin-ui:
+
+volumes:
+  aws-mcp-vault:

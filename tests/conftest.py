@@ -1,6 +1,7 @@
 """Synthetic accounts and SDK stubs; no production credentials or AWS traffic."""
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import boto3
 import pytest
@@ -8,8 +9,10 @@ from botocore.stub import Stubber
 
 from server import Service
 from src import sessions
-from src.configuration import Profiles, Settings
+from src.configuration import ENV_PREFIX, SERVICE, Profiles, Settings
 from src.security import Redactor
+from src.vault import Vault
+from tests.admin_fixture import SHARED_SECRET, VAULT_KEY, Accounts, AdminInterface, serve_vault
 
 SOURCE_KEY = "AKIA" + "S" * 16
 SOURCE_SECRET = "source-secret-" + "s" * 30
@@ -18,15 +21,26 @@ ASSUMED_SECRET = "assumed-secret-" + "a" * 30
 ASSUMED_TOKEN = "assumed-session-token-" + "t" * 30
 
 
-def write_profiles(directory: Path):
-    directory.mkdir(exist_ok=True)
-    (directory / "config").write_text(
-        "[profile first]\nrole_arn=arn:aws:iam::111111111111:role/ReadOnly\nsource_profile=source\nregion=eu-west-1\n"
-        "[profile second]\nrole_arn=arn:aws:iam::222222222222:role/ReadOnly\nsource_profile=source\nregion=eu-west-1\n"
-    )
-    (directory / "credentials").write_text(
-        f"[source]\naws_access_key_id={SOURCE_KEY}\naws_secret_access_key={SOURCE_SECRET}\n"
-    )
+def account_payload():
+    return {
+        "schema_version": 1,
+        "sources": {
+            "source": {
+                "type": "iam_static_key",
+                "aws_access_key_id": SOURCE_KEY,
+                "aws_secret_access_key": SOURCE_SECRET,
+            }
+        },
+        "profiles": {
+            name: {
+                "type": "assume_role",
+                "source": "source",
+                "role_arn": f"arn:aws:iam::{account}:role/ReadOnly",
+                "region": "eu-west-1",
+            }
+            for name, account in (("first", "111111111111"), ("second", "222222222222"))
+        },
+    }
 
 
 def stubbed_session(profile, settings):
@@ -64,19 +78,41 @@ def stubbed_session(profile, settings):
 
 
 @pytest.fixture
-def profile_files(tmp_path):
-    directory = tmp_path / "aws"
-    write_profiles(directory)
-    return directory
+def accounts():
+    return Accounts(account_payload())
 
 
 @pytest.fixture
-def service(tmp_path, profile_files, monkeypatch):
+def admin(tmp_path):
+    """A running pull endpoint, its vault and the settings an MCP service needs to use it."""
+    directory = tmp_path / "data"
+    directory.mkdir(mode=0o700)
+    vault = Vault(SERVICE, VAULT_KEY, directory)
+    vault.update("", lambda current: account_payload())
+    with serve_vault(vault) as url:
+        yield SimpleNamespace(
+            vault=vault,
+            environment={
+                f"{ENV_PREFIX}_ADMIN_URL": url,
+                f"{ENV_PREFIX}_SHARED_SECRET": SHARED_SECRET.hex(),
+            },
+        )
+
+
+@pytest.fixture
+def admin_ui(tmp_path):
+    directory = tmp_path / "admin-data"
+    directory.mkdir(mode=0o700)
+    return AdminInterface(directory, account_payload())
+
+
+@pytest.fixture
+def service(tmp_path, accounts, monkeypatch):
     monkeypatch.setattr(sessions, "assumed_session", stubbed_session)
     directory = tmp_path / "exports"
     directory.mkdir(mode=0o700)
     redactor = Redactor()
-    profiles = Profiles(redactor, profile_files)
+    profiles = Profiles(redactor, accounts.client())
     settings = Settings(export_dir=directory, client_export_dir=Path("/exports/aws-mcp"))
     instance = Service(settings, profiles, redactor)
     yield instance

@@ -6,7 +6,7 @@ All AWS account operations require an explicit `session_id` returned by `aws_ope
 
 | Tool | Purpose | Read-only | Inputs |
 | --- | --- | --- | --- |
-| `aws_list_profiles` | List eligible named direct `AssumeRole` profiles from `/config/.aws` | Yes | None |
+| `aws_list_profiles` | List eligible named direct `AssumeRole` profiles collected from the admin service, with any warnings | Yes | None |
 | `aws_open_session` | Assume the selected role and verify account and ARN with `sts:GetCallerIdentity` | No (creates session) | `profile` |
 | `aws_list_sessions` | List active sessions and their verified identities | Yes | None |
 | `aws_session_info` | Inspect one active session; reports expiry or restart loss explicitly | Yes | `session_id` |
@@ -37,7 +37,7 @@ All AWS account operations require an explicit `session_id` returned by `aws_ope
 
 - **`inline`:** Collects SDK pages up to `max_results`, `max_bytes` (max `16 MiB`) or `AWS_MCP_REQUEST_TIMEOUT`. Returns `pages`, `pages_returned`, `complete`, and a `continuation_token` if more data remains.
 - **`paginated`:** Returns at most one SDK page and a `continuation_token` if further pages exist.
-- **`file` (optional; requires `AWS_MCP_ENABLE_FILE_EXPORT=true` and a shared export directory):** Streams sanitised pages line-by-line into a private `0600` JSONL file inside the configured container export directory (without symlinks or overwrites) and returns `file` metadata (`path`, `bytes`, `format`) using `AWS_MCP_CLIENT_EXPORT_DIR`. Clients without shared filesystem access should use `inline` or `paginated`, or deploy with `AWS_MCP_ENABLE_FILE_EXPORT=false` so `file` is omitted from tool schemas and server instructions. Each JSONL line is `{"data": <aws-page>}` (for example, local inspection with `jq -c '.data.Reservations[]?.Instances[]? | {InstanceId, State}' <path>`).
+- **`file` (optional; requires `AWS_MCP_ENABLE_FILE_EXPORT=true` and a shared export directory):** Streams sanitised pages line-by-line into a private `0600` JSONL file inside `/tmp/aws-mcp` (without symlinks or overwrites) and returns `file` metadata (`path`, `bytes`, `format`) using `AWS_MCP_CLIENT_EXPORT_DIR`. Clients without shared filesystem access should use `inline` or `paginated`, or deploy with `AWS_MCP_ENABLE_FILE_EXPORT=false` so `file` is omitted from tool schemas and server instructions. Each JSONL line is `{"data": <aws-page>}` (for example, local inspection with `jq -c '.data.Reservations[]?.Instances[]? | {InstanceId, State}' <path>`).
 - **Operations without SDK paginators:** Return `pagination: "native_parameters"` and preserve native next-token fields unchanged in response data.
 - **Continuation tokens:** May be reused after reopening the same profile/role in a new session, but cannot cross accounts, roles, regions, operations or parameters.
 
@@ -50,12 +50,21 @@ All AWS account operations require an explicit `session_id` returned by `aws_ope
 - Binary fields are sanitised and base64-encoded (`{"encoding": "base64", "data": "..."}`); streaming response bodies (`StreamingBody`) are closed and rejected with `UNSUPPORTED_STREAM`.
 - Failed or timed-out SDK calls are never automatically retried (`total_max_attempts: 1`). Reconcile state before repeating a write.
 
+## Account warnings
+
+Listing profiles returns a `warnings` array, and opening an unknown profile includes the same warnings, when accounts may be missing or out of date:
+
+| Code | Meaning |
+| --- | --- |
+| `VAULT_UNAVAILABLE` | The admin service cannot be reached. Results use the accounts last received, at `last_pulled_at`, or none if that is `null` |
+| `VAULT_EMPTY` | The admin service has no usable profiles |
+
 ## Structured error codes
 
 | Code | Meaning |
 | --- | --- |
-| `CONFIGURATION_ERROR` | Dedicated `/config/.aws/config` or `credentials` file is missing, unreadable or uses INI `DEFAULT` inheritance |
-| `INVALID_PROFILE` | Requested profile is missing, default, source-only or uses unsupported AWS config keys |
+| `CONFIGURATION_ERROR` | The admin service rejected this service's shared secret or returned an invalid response |
+| `INVALID_PROFILE` | Requested profile does not exist in the admin service; there is no default profile |
 | `SESSION_REQUIRED` | Empty or missing `session_id` |
 | `SESSION_NOT_FOUND` | Unknown, closed or post-restart lost session; reopen explicitly and verify identity |
 | `SESSION_EXPIRED` | Session idle timeout elapsed; reopen explicitly and verify identity |

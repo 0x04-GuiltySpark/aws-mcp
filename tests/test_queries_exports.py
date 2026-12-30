@@ -260,7 +260,7 @@ def test_native_page_size_is_preserved(service, opened):
 
 
 async def test_disabled_file_export_omits_advertisement_and_skips_export_dir(
-    tmp_path, profile_files, monkeypatch
+    tmp_path, accounts, monkeypatch
 ):
     from server import Service, create_mcp
     from src import sessions
@@ -272,7 +272,7 @@ async def test_disabled_file_export_omits_advertisement_and_skips_export_dir(
     missing_dir = tmp_path / "does-not-exist"
     redactor = Redactor()
     settings = Settings(enable_file_export=False, export_dir=missing_dir)
-    service = Service(settings, Profiles(redactor, profile_files), redactor)
+    service = Service(settings, Profiles(redactor, accounts.client()), redactor)
     assert service.exports is None
     mcp = create_mcp(service)
     assert not re.search(r"\bfiles?\b|\bexports?\b", mcp.instructions or "", re.IGNORECASE)
